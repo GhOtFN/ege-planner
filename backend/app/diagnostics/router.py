@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import text, select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_db
-from app.models import User, Task, Session, ActivityEvent, Reminder
+from app.models import User, Task, Session, ActivityEvent, Reminder, RequestLog
 from app.bot.bot import bot
 from app.scheduler import scheduler
 from app.config import settings, APP_START_TIME
@@ -28,6 +28,7 @@ async def get_diagnostics(db: AsyncSession = Depends(get_db)):
             ("tasks", Task),
             ("sessions", Session),
             ("activity_events", ActivityEvent),
+            ("request_logs", RequestLog),
             ("reminders", Reminder),
         ]:
             try:
