@@ -1,10 +1,17 @@
 import asyncio
+import time
 from contextlib import asynccontextmanager
+from uuid import UUID
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import text, select
 from app.config import settings, APP_START_TIME
 from app.db import engine, async_session
-from app.models import Base, User
+from app.models import Base, User, RequestLog
+from app.auth.jwt import decode_access
+from app.activity.userinfo import (
+    get_client_ip, parse_user_agent, geo_from_headers, resolve_geo,
+)
 
 # Импорт всех роутеров
 from app.auth.router import router as auth_router
@@ -22,6 +29,89 @@ from passlib.context import CryptContext
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
+# Миграции для уже существующих баз (create_all не меняет старые таблицы).
+MIGRATIONS = [
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS username VARCHAR",
+    "ALTER TABLE users ALTER COLUMN email DROP NOT NULL",
+    "CREATE UNIQUE INDEX IF NOT EXISTS ix_users_username ON users (username)",
+    "CREATE INDEX IF NOT EXISTS ix_subjects_user_id ON subjects (user_id)",
+    "CREATE INDEX IF NOT EXISTS ix_tasks_user_start_at ON tasks (user_id, start_at)",
+    "CREATE INDEX IF NOT EXISTS ix_tasks_user_status ON tasks (user_id, status)",
+    "CREATE INDEX IF NOT EXISTS ix_sessions_user_revoked ON sessions (user_id, revoked_at)",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS country VARCHAR",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS region VARCHAR",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS city VARCHAR",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS device_type VARCHAR",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS os VARCHAR",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS browser VARCHAR",
+    "ALTER TABLE activity_events ADD COLUMN IF NOT EXISTS country VARCHAR",
+    "ALTER TABLE activity_events ADD COLUMN IF NOT EXISTS region VARCHAR",
+    "ALTER TABLE activity_events ADD COLUMN IF NOT EXISTS city VARCHAR",
+    "ALTER TABLE activity_events ADD COLUMN IF NOT EXISTS device_type VARCHAR",
+    "ALTER TABLE activity_events ADD COLUMN IF NOT EXISTS device_name VARCHAR",
+    "ALTER TABLE activity_events ADD COLUMN IF NOT EXISTS os VARCHAR",
+    "ALTER TABLE activity_events ADD COLUMN IF NOT EXISTS browser VARCHAR",
+    "ALTER TABLE activity_events ADD COLUMN IF NOT EXISTS method VARCHAR",
+    "ALTER TABLE activity_events ADD COLUMN IF NOT EXISTS path VARCHAR",
+    "ALTER TABLE activity_events ADD COLUMN IF NOT EXISTS status_code INTEGER",
+    "CREATE INDEX IF NOT EXISTS ix_activity_effective_created ON activity_events (effective_user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS ix_activity_created_at ON activity_events (created_at)",
+    "CREATE INDEX IF NOT EXISTS ix_request_logs_created_at ON request_logs (created_at)",
+    "CREATE INDEX IF NOT EXISTS ix_request_logs_user_created ON request_logs (user_id, created_at)",
+]
+
+
+async def run_migrations():
+    for statement in MIGRATIONS:
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(text(statement))
+        except Exception as e:
+            print(f"--> [MIGRATION SKIP] {statement[:70]}...: {e}")
+
+
+def _as_uuid(value):
+    if not value:
+        return None
+    try:
+        return UUID(str(value))
+    except (ValueError, TypeError):
+        return None
+
+
+_log_tasks: set[asyncio.Task] = set()
+
+
+async def _write_request_log(payload: dict):
+    """Пишет запрос в отдельной сессии, чтобы не тормозить ответ пользователю."""
+    try:
+        geo = await resolve_geo(payload["ip"], payload["headers"])
+        async with async_session() as db:
+            db.add(RequestLog(
+                user_id=_as_uuid(payload["user_id"]),
+                actor_id=_as_uuid(payload["actor_id"]),
+                method=payload["method"],
+                path=payload["path"],
+                query=payload["query"],
+                status_code=payload["status_code"],
+                duration_ms=payload["duration_ms"],
+                ip_address=payload["ip"],
+                country=geo.get("country"),
+                region=geo.get("region"),
+                city=geo.get("city"),
+                user_agent=payload["user_agent"],
+                device_type=payload["device"]["device_type"],
+                device_name=payload["device"]["device_name"],
+                os=payload["device"]["os"],
+                browser=payload["device"]["browser"],
+                referer=payload["referer"],
+                accept_language=payload["accept_language"],
+                is_impersonation=payload["is_impersonation"],
+            ))
+            await db.commit()
+    except Exception as e:
+        print("--> [REQUEST LOG ERROR]", e)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -30,6 +120,8 @@ async def lifespan(app: FastAPI):
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
         print("--> [STARTUP] DB connected and tables checked.")
+        await run_migrations()
+        print("--> [STARTUP] Migrations checked.")
     except Exception as e:
         print("--> [STARTUP ERROR] DB connection failed:", str(e))
 
@@ -37,7 +129,6 @@ async def lifespan(app: FastAPI):
         print("--> [STARTUP] Checking superadmin...")
         try:
             async with async_session() as db:
-                from sqlalchemy import select
                 res = await db.execute(
                     select(User).where(User.email == settings.bootstrap_superadmin_email)
                 )
@@ -83,9 +174,47 @@ app.add_middleware(
 )
 
 @app.middleware("http")
-async def real_ip(request: Request, call_next):
-    request.state.client_ip = request.client.host if request.client else None
-    return await call_next(request)
+async def audit_requests(request: Request, call_next):
+    """Логирует абсолютно каждый запрос: IP, гео, устройство, действие, статус, скорость."""
+    request.state.client_ip = get_client_ip(request)
+    request.state.device = parse_user_agent(request.headers.get("User-Agent"))
+    request.state.geo = geo_from_headers(request.headers)
+
+    started = time.perf_counter()
+    response = await call_next(request)
+    duration_ms = (time.perf_counter() - started) * 1000
+
+    user_id = getattr(request.state, "user_id", None)
+    impersonator_id = getattr(request.state, "impersonator_id", None)
+    if not user_id:
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            payload = decode_access(auth_header[7:])
+            if payload:
+                user_id = payload.get("sub")
+                impersonator_id = impersonator_id or payload.get("impersonator_id")
+
+    payload = {
+        "user_id": user_id,
+        "actor_id": impersonator_id or user_id,
+        "method": request.method,
+        "path": request.url.path,
+        "query": request.url.query or None,
+        "status_code": response.status_code,
+        "duration_ms": duration_ms,
+        "ip": request.state.client_ip,
+        "headers": dict(request.headers),
+        "user_agent": request.headers.get("User-Agent"),
+        "device": request.state.device,
+        "referer": request.headers.get("Referer"),
+        "accept_language": request.headers.get("Accept-Language"),
+        "is_impersonation": bool(impersonator_id),
+    }
+    task = asyncio.create_task(_write_request_log(payload))
+    _log_tasks.add(task)
+    task.add_done_callback(_log_tasks.discard)
+    return response
+
 
 # Подключение всех роутеров к приложению
 app.include_router(auth_router)
