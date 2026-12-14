@@ -1,10 +1,9 @@
 "use client";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowLeft, X, Trash2, CheckCircle2 } from "lucide-react";
 import Link from "next/link";
-
-const API_URL = (process.env.NEXT_PUBLIC_API_URL || "").replace(/\/$/, "");
+import { apiFetch } from "../lib/api";
 const DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
 const HOURS = Array.from({ length: 17 }, (_, i) => i + 6); // 6..22
 
@@ -20,16 +19,14 @@ export default function TemplatesPage() {
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(true);
   const [savedStatus, setSavedStatus] = useState<"idle" | "saving" | "saved">("idle");
-
-  const getToken = () => sessionStorage.getItem("impersonation_token") || localStorage.getItem("access_token");
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     (async () => {
-      const token = getToken();
       // Загружаем предметы и профиль (где лежит сохраненный шаблон)
       const [subsRes, meRes] = await Promise.all([
-        fetch(`${API_URL}/subjects/`, { headers: { Authorization: `Bearer ${token}` } }),
-        fetch(`${API_URL}/auth/me`, { headers: { Authorization: `Bearer ${token}` } })
+        apiFetch("/subjects/"),
+        apiFetch("/auth/me"),
       ]);
       
       if (subsRes.ok) { 
@@ -45,12 +42,12 @@ export default function TemplatesPage() {
     })();
   }, []);
 
-  // Сохраняем шаблон в базу при каждом изменении (автосохранение)
+  // Сохраняем шаблон в базу (автосохранение с небольшой задержкой)
   const saveToDatabase = async (newSlots: Slot[]) => {
     setSavedStatus("saving");
-    await fetch(`${API_URL}/auth/me`, {
+    await apiFetch("/auth/me", {
       method: "PATCH",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${getToken()}` },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ weekly_template: newSlots })
     });
     setSavedStatus("saved");
@@ -59,7 +56,8 @@ export default function TemplatesPage() {
 
   const updateSlots = (newSlots: Slot[]) => {
     setSlots(newSlots);
-    saveToDatabase(newSlots);
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(() => saveToDatabase(newSlots), 500);
   };
 
   const applySlot = () => {
@@ -83,9 +81,9 @@ export default function TemplatesPage() {
   const applyTemplateToCalendar = async () => {
     if (slots.length === 0) return;
     setSaving(true);
-    const res = await fetch(`${API_URL}/tasks/apply-template`, {
+    const res = await apiFetch("/tasks/apply-template", {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${getToken()}` },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         slots: slots.map(s => ({ day_of_week: s.day, hour: s.hour, subject_id: s.subject_id, duration_min: s.duration })),
         weeks: 4
