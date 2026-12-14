@@ -1,15 +1,28 @@
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, Field
 from uuid import UUID
 from datetime import datetime, date
 
 # --- Авторизация и пользователи ---
 class UserRegister(BaseModel):
-    email: EmailStr
+    # Можно передать login (email или имя пользователя) либо email/username отдельно.
+    login: str | None = None
+    email: str | None = None
+    username: str | None = None
     password: str
 
+    @property
+    def identifier(self) -> str:
+        return (self.login or self.email or self.username or "").strip()
+
 class UserLogin(BaseModel):
-    email: EmailStr
+    login: str | None = None
+    email: str | None = None
+    username: str | None = None
     password: str
+
+    @property
+    def identifier(self) -> str:
+        return (self.login or self.email or self.username or "").strip()
 
 class TokenResponse(BaseModel):
     access_token: str
@@ -54,7 +67,7 @@ class TaskCreate(BaseModel):
     notes: str | None = None
     recurrence_rule: str | None = None
     is_deadline: bool = False
-    reminder_offsets: list[int] = []
+    reminder_offsets: list[int] = Field(default_factory=list)
     
 class TaskUpdate(BaseModel):
     title: str | None = None
@@ -82,7 +95,7 @@ class PushSubscriptionCreate(BaseModel):
 
 # В конец
 class ReminderOffsets(BaseModel):
-    offsets: list[int] = []
+    offsets: list[int] = Field(default_factory=list)
 
 class TaskCreateV2(BaseModel):
     title: str
@@ -91,7 +104,7 @@ class TaskCreateV2(BaseModel):
     subject_id: UUID | None = None
     notes: str | None = None
     is_deadline: bool = False
-    reminder_offsets: list[int] = []  # Список интервалов в минутах [1440, 120, 30]
+    reminder_offsets: list[int] = Field(default_factory=list)  # Список интервалов в минутах [1440, 120, 30]
 
 class TemplateSlot(BaseModel):
     day_of_week: int  # 0=Пн..6=Вс
