@@ -5,7 +5,7 @@ from passlib.context import CryptContext
 from uuid import UUID
 from datetime import datetime, timezone, timedelta
 from app.db import get_db
-from app.models import User, Session, ActivityEvent
+from app.models import User, Session, ActivityEvent, RequestLog
 from app.auth.deps import require_admin, require_superadmin
 from app.auth.jwt import create_access_token
 from app.schemas import AdminActionRequest
@@ -26,21 +26,36 @@ async def verify_password(password: str, user: User):
 async def list_users(current: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(User).order_by(User.created_at.desc()))
     users = result.scalars().all()
-    return [{"id": str(u.id), "email": u.email, "role": u.role, "telegram_id": u.telegram_id} for u in users]
+    return [
+        {
+            "id": str(u.id),
+            "email": u.email,
+            "username": u.username,
+            "role": u.role,
+            "telegram_id": u.telegram_id,
+            "created_at": u.created_at.isoformat() if u.created_at else None,
+        }
+        for u in users
+    ]
+
+def _user_label(user: User | None) -> str:
+    if not user:
+        return "Unknown"
+    return user.username or user.email or str(user.id)
 
 @router.get("/logs")
 async def get_logs(current: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
-    # Достаем последние 200 событий с именами пользователей
+    # Достаем последние события с именами пользователей
     result = await db.execute(
         select(ActivityEvent)
         .order_by(ActivityEvent.created_at.desc())
-        .limit(200)
+        .limit(300)
     )
     logs = result.scalars().all()
     
-    # Получаем всех юзеров для маппинга ID -> Email
     users_res = await db.execute(select(User))
-    users_map = {str(u.id): u.email for u in users_res.scalars().all()}
+    users = users_res.scalars().all()
+    users_map = {str(u.id): _user_label(u) for u in users}
     
     return [
         {
@@ -51,10 +66,61 @@ async def get_logs(current: User = Depends(require_admin), db: AsyncSession = De
             "is_impersonation": log.is_impersonation,
             "ip_address": log.ip_address,
             "user_agent": log.user_agent,
+            "country": log.country,
+            "region": log.region,
+            "city": log.city,
+            "device_type": log.device_type,
+            "device_name": log.device_name,
+            "os": log.os,
+            "browser": log.browser,
+            "method": log.method,
+            "path": log.path,
+            "status_code": log.status_code,
             "created_at": log.created_at.isoformat(),
             "entity_type": log.entity_type,
+            "entity_id": str(log.entity_id) if log.entity_id else None,
             "before_state": log.before_state,
             "after_state": log.after_state,
+        }
+        for log in logs
+    ]
+
+@router.get("/request-logs")
+async def get_request_logs(current: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
+    """Полный журнал HTTP-запросов (включая неудачные входы)."""
+    result = await db.execute(
+        select(RequestLog).order_by(RequestLog.created_at.desc()).limit(300)
+    )
+    logs = result.scalars().all()
+
+    user_ids = {log.user_id for log in logs if log.user_id}
+    users_map = {}
+    if user_ids:
+        users_res = await db.execute(select(User).where(User.id.in_(user_ids)))
+        users_map = {str(u.id): _user_label(u) for u in users_res.scalars().all()}
+
+    return [
+        {
+            "id": str(log.id),
+            "user": users_map.get(str(log.user_id), "Гость") if log.user_id else "Гость",
+            "method": log.method,
+            "path": log.path,
+            "query": log.query,
+            "status_code": log.status_code,
+            "duration_ms": round(log.duration_ms or 0, 1),
+            "ip_address": log.ip_address,
+            "country": log.country,
+            "region": log.region,
+            "city": log.city,
+            "device_type": log.device_type,
+            "device_name": log.device_name,
+            "os": log.os,
+            "browser": log.browser,
+            "user_agent": log.user_agent,
+            "referer": log.referer,
+            "accept_language": log.accept_language,
+            "is_impersonation": log.is_impersonation,
+            "created_at": log.created_at.isoformat(),
         }
         for log in logs
     ]
@@ -110,18 +176,35 @@ async def get_bot_messages(user_id: UUID, current: User = Depends(require_admin)
     return [{"id": str(m.id), "direction": m.direction, "text": m.text, "created_at": m.created_at.isoformat()} for m in res.scalars().all()]
 
 @router.post("/send-push/{user_id}")
-async def admin_send_push(user_id: UUID, data: AdminPushReq, current: User = Depends(require_admin)):
+async def admin_send_push(
+    user_id: UUID,
+    data: AdminPushReq,
+    request: Request,
+    current: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
     await send_push_to_user(user_id, data.title, data.body)
+    await log_action(request, db, "ADMIN_SEND_PUSH", entity_type="user", entity_id=str(user_id),
+                     after_state={"title": data.title, "body": data.body})
+    await db.commit()
     return {"ok": True}
 
 @router.post("/send-telegram/{user_id}")
-async def admin_send_telegram(user_id: UUID, data: AdminTelegramReq, current: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
+async def admin_send_telegram(
+    user_id: UUID,
+    data: AdminTelegramReq,
+    request: Request,
+    current: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
     target = await db.get(User, user_id)
     if not target or not target.telegram_id:
         raise HTTPException(400, "У пользователя не привязан Telegram")
     try:
         await bot.send_message(target.telegram_id, data.text)
         db.add(BotMessage(user_id=user_id, telegram_id=target.telegram_id, direction="out", text=f"[Админ] {data.text}"))
+        await log_action(request, db, "ADMIN_SEND_TELEGRAM", entity_type="user", entity_id=str(user_id),
+                         after_state={"text": data.text})
         await db.commit()
     except Exception as e:
         raise HTTPException(500, f"Ошибка: {e}")
