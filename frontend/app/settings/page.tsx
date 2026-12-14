@@ -1,11 +1,10 @@
 "use client";
 import { useState, useEffect } from "react";
-import { useRouter } from "next/navigation";
 import Link from "next/link";
-import { Trash2, Send, CheckCircle2, KeyRound, Share2, Bell, ArrowLeft, CalendarDays, LayoutTemplate } from "lucide-react";
+import { Trash2, Send, CheckCircle2, KeyRound, Share2, Bell, ArrowLeft, CalendarDays, LayoutTemplate, UserRound, Loader2 } from "lucide-react";
+import { apiFetch } from "../lib/api";
+import { useAuth } from "../providers/AuthProvider";
 
-const API_URL = (process.env.NEXT_PUBLIC_API_URL || "").replace(/\/$/, "");
-const BOT_NAME = process.env.NEXT_PUBLIC_TELEGRAM_BOT_NAME || "вашего_бота";
 const VAPID_PUBLIC_KEY = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || "";
 
 function urlBase64ToUint8Array(base64String: string) {
@@ -18,7 +17,7 @@ function urlBase64ToUint8Array(base64String: string) {
 }
 
 export default function SettingsPage() {
-  const router = useRouter();
+  const { user, logout } = useAuth();
   const [offset, setOffset] = useState(30);
   const [timezone, setTimezone] = useState("Europe/Moscow");
   const [telegramId, setTelegramId] = useState<number | null>(null);
@@ -30,6 +29,7 @@ export default function SettingsPage() {
   const [newPassword, setNewPassword] = useState("");
   const [pushEnabled, setPushEnabled] = useState(false);
   const [examDates, setExamDates] = useState<Record<string, string>>({});
+  const [profileLoading, setProfileLoading] = useState(true);
 
   const [toast, setToast] = useState<{ msg: string; type: "success" | "error" } | null>(null);
   const [confirmModal, setConfirmModal] = useState<{ title: string; msg: string; action: () => void } | null>(null);
@@ -38,41 +38,53 @@ export default function SettingsPage() {
     setToast({ msg, type });
     setTimeout(() => setToast(null), 3000);
   };
-  const getToken = () => sessionStorage.getItem("impersonation_token") || localStorage.getItem("access_token");
+
+  const loadPushState = async () => {
+    if (!("serviceWorker" in navigator) || !("PushManager" in window)) return;
+    try {
+      // navigator.serviceWorker.ready может висеть вечно, если SW не поставился.
+      const reg = await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("sw timeout")), 1500)),
+      ]);
+      const sub = await reg.pushManager.getSubscription();
+      setPushEnabled(!!sub);
+    } catch {
+      setPushEnabled(false);
+    }
+  };
 
   const fetchData = async () => {
-    const token = getToken();
-    if (!token) return;
-    const [meRes, subRes] = await Promise.all([
-      fetch(`${API_URL}/auth/me`, { headers: { Authorization: `Bearer ${token}` } }),
-      fetch(`${API_URL}/subjects/`, { headers: { Authorization: `Bearer ${token}` } }),
-    ]);
-    if (meRes.ok) {
-      const me = await meRes.json();
-      setOffset(me.notification_offset || 30);
-      setTimezone(me.timezone || "Europe/Moscow");
-      setTelegramId(me.telegram_id || null);
-      setExamDates(me.exam_dates || {});
-      if (me.share_token) setShareLink(`${window.location.origin}/share/${me.share_token}`);
-    }
-    if (subRes.ok) setSubjects(await subRes.json());
-    if ("serviceWorker" in navigator && "PushManager" in window) {
-      try {
-        const reg = await navigator.serviceWorker.ready;
-        const sub = await reg.pushManager.getSubscription();
-        setPushEnabled(!!sub);
-      } catch (e) {
-        console.error("SW error", e);
+    setProfileLoading(true);
+    try {
+      const [meRes, subRes] = await Promise.all([
+        apiFetch("/auth/me"),
+        apiFetch("/subjects/"),
+      ]);
+      if (meRes.ok) {
+        const me = await meRes.json();
+        setOffset(me.notification_offset ?? 30);
+        setTimezone(me.timezone || "Europe/Moscow");
+        setTelegramId(me.telegram_id || null);
+        setExamDates(me.exam_dates || {});
+        if (me.share_token) setShareLink(`${window.location.origin}/share/${me.share_token}`);
       }
+      if (subRes.ok) setSubjects(await subRes.json());
+    } catch {
+      // профиль останется с дефолтными значениями
+    } finally {
+      setProfileLoading(false);
     }
+    // Push проверяем отдельно и с таймаутом — он больше не блокирует страницу.
+    loadPushState();
   };
 
   useEffect(() => { fetchData(); }, []);
 
   const handleSave = async () => {
-    await fetch(`${API_URL}/auth/me`, {
+    await apiFetch("/auth/me", {
       method: "PATCH",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${getToken()}` },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ notification_offset: Number(offset), timezone, exam_dates: examDates }),
     });
     showToast("Настройки сохранены");
@@ -89,9 +101,9 @@ export default function SettingsPage() {
         userVisibleOnly: true,
         applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY),
       });
-      const res = await fetch(`${API_URL}/auth/push-subscribe`, {
+      const res = await apiFetch("/auth/push-subscribe", {
         method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${getToken()}` },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify(sub),
       });
       if (res.ok) {
@@ -119,13 +131,13 @@ export default function SettingsPage() {
 
   const testPush = async () => {
     showToast("Отправка...");
-    const res = await fetch(`${API_URL}/auth/test-push`, { method: "POST", headers: { Authorization: `Bearer ${getToken()}` } });
+    const res = await apiFetch("/auth/test-push", { method: "POST" });
     if (res.ok) showToast("Тест отправлен!");
     else showToast("Ошибка отправки", "error");
   };
 
   const handleShare = async () => {
-    const res = await fetch(`${API_URL}/auth/share-token`, { method: "POST", headers: { Authorization: `Bearer ${getToken()}` } });
+    const res = await apiFetch("/auth/share-token", { method: "POST" });
     if (res.ok) {
       const data = await res.json();
       const url = `${window.location.origin}/share/${data.token}`;
@@ -137,9 +149,9 @@ export default function SettingsPage() {
 
   const handleChangePassword = async () => {
     if (newPassword.length < 6) return showToast("Пароль должен быть больше 5 символов", "error");
-    const res = await fetch(`${API_URL}/auth/change-password`, {
+    const res = await apiFetch("/auth/change-password", {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${getToken()}` },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }),
     });
     if (res.ok) {
@@ -155,7 +167,7 @@ export default function SettingsPage() {
       title: "Отвязать Telegram?",
       msg: "Уведомления не будут приходить.",
       action: async () => {
-        await fetch(`${API_URL}/auth/unlink-telegram`, { method: "POST", headers: { Authorization: `Bearer ${getToken()}` } });
+        await apiFetch("/auth/unlink-telegram", { method: "POST" });
         setConfirmModal(null); fetchData();
       },
     });
@@ -163,9 +175,9 @@ export default function SettingsPage() {
 
   const handleAddSubject = async () => {
     if (!newSubjectName.trim()) return;
-    const res = await fetch(`${API_URL}/subjects/`, {
+    const res = await apiFetch("/subjects/", {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${getToken()}` },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: newSubjectName, color: "#6B7280" }),
     });
     if (res.ok) { setNewSubjectName(""); fetchData(); }
@@ -177,7 +189,7 @@ export default function SettingsPage() {
       title: "Удалить предмет?",
       msg: "Задачи останутся, но потеряют цвет.",
       action: async () => {
-        await fetch(`${API_URL}/subjects/${id}`, { method: "DELETE", headers: { Authorization: `Bearer ${getToken()}` } });
+        await apiFetch(`/subjects/${id}`, { method: "DELETE" });
         setConfirmModal(null); fetchData();
       },
     });
@@ -205,6 +217,19 @@ export default function SettingsPage() {
       )}
 
       <h1 className="text-2xl font-bold text-gray-800 mb-4">Настройки</h1>
+
+      <div className="bg-white rounded-2xl shadow-sm border p-5 flex items-center gap-4">
+        <div className="w-12 h-12 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center">
+          <UserRound size={24} />
+        </div>
+        <div className="min-w-0">
+          <p className="font-bold text-gray-800 truncate">{user?.username || user?.email || "Аккаунт"}</p>
+          <p className="text-xs text-gray-500 truncate">
+            {user?.username ? (user?.email ? `${user.email}` : "Вход по логину") : "Вход по email"}
+          </p>
+        </div>
+        {profileLoading && <Loader2 size={18} className="ml-auto animate-spin text-gray-400" />}
+      </div>
 
       {/* Шаблоны недели */}
       <div className="bg-white rounded-2xl shadow-sm border p-5">
@@ -288,9 +313,9 @@ export default function SettingsPage() {
             <div className="flex gap-2">
               <input value={linkCode} onChange={e => setLinkCode(e.target.value)} placeholder="Код из бота" className="flex-1 border p-2.5 rounded-xl text-sm bg-gray-50" />
               <button onClick={async () => {
-                const res = await fetch(`${API_URL}/auth/link-telegram`, {
+                const res = await apiFetch("/auth/link-telegram", {
                   method: "POST",
-                  headers: { "Content-Type": "application/json", Authorization: `Bearer ${getToken()}` },
+                  headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({ code: linkCode }),
                 });
                 if (res.ok) { setLinkCode(""); fetchData(); } else showToast("Неверный код", "error");
@@ -340,7 +365,15 @@ export default function SettingsPage() {
         <button onClick={handleChangePassword} className="px-5 py-2.5 bg-gray-800 text-white rounded-xl text-sm font-medium">Изменить</button>
 
         <div className="pt-4 border-t flex justify-center">
-          <button onClick={() => { localStorage.clear(); sessionStorage.clear(); router.push("/"); window.location.reload(); }} className="text-red-600 text-sm font-medium hover:underline">Выйти из аккаунта</button>
+          <button
+            onClick={async () => {
+              await logout();
+              window.location.href = "/";
+            }}
+            className="text-red-600 text-sm font-medium hover:underline"
+          >
+            Выйти из аккаунта
+          </button>
         </div>
       </div>
     </div>
