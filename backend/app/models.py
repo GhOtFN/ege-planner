@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime, date
 from sqlalchemy import (
     String, Boolean, Integer, SmallInteger, Text, TIMESTAMP, 
-    ForeignKey, CheckConstraint, func, UUID, JSON, Date
+    ForeignKey, CheckConstraint, func, UUID, JSON, Date, Index, Float
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -12,7 +12,9 @@ class Base(DeclarativeBase):
 class User(Base):
     __tablename__ = "users"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    email: Mapped[str] = mapped_column(String, unique=True, nullable=False)
+    # Можно регистрироваться только по логину — тогда email остаётся пустым.
+    username: Mapped[str | None] = mapped_column(String, unique=True, nullable=True, index=True)
+    email: Mapped[str | None] = mapped_column(String, unique=True, nullable=True)
     password_hash: Mapped[str] = mapped_column(String, nullable=False)
     role: Mapped[str] = mapped_column(String, default="user")
     telegram_id: Mapped[int | None] = mapped_column(Integer, unique=True, nullable=True)
@@ -53,6 +55,12 @@ class Session(Base):
     device_name: Mapped[str | None] = mapped_column(String, nullable=True)
     user_agent: Mapped[str | None] = mapped_column(Text, nullable=True)
     ip_address: Mapped[str | None] = mapped_column(String, nullable=True)
+    country: Mapped[str | None] = mapped_column(String, nullable=True)
+    region: Mapped[str | None] = mapped_column(String, nullable=True)
+    city: Mapped[str | None] = mapped_column(String, nullable=True)
+    device_type: Mapped[str | None] = mapped_column(String, nullable=True)
+    os: Mapped[str | None] = mapped_column(String, nullable=True)
+    browser: Mapped[str | None] = mapped_column(String, nullable=True)
     impersonator_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     is_impersonation: Mapped[bool] = mapped_column(Boolean, default=False)
     impersonation_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -61,12 +69,20 @@ class Session(Base):
     expires_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
 
+    __table_args__ = (
+        Index("ix_sessions_user_revoked", "user_id", "revoked_at"),
+    )
+
 class Subject(Base):
     __tablename__ = "subjects"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     name: Mapped[str] = mapped_column(String, nullable=False)
     color: Mapped[str] = mapped_column(String, default="#6B7280")
+
+    __table_args__ = (
+        Index("ix_subjects_user_id", "user_id"),
+    )
 
 class Task(Base):
     __tablename__ = "tasks"
@@ -85,6 +101,11 @@ class Task(Base):
     is_deadline: Mapped[bool] = mapped_column(Boolean, default=False)
     
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        Index("ix_tasks_user_start_at", "user_id", "start_at"),
+        Index("ix_tasks_user_status", "user_id", "status"),
+    )
 
 class MockExam(Base):
     __tablename__ = "mock_exams"
@@ -117,8 +138,53 @@ class ActivityEvent(Base):
     is_impersonation: Mapped[bool] = mapped_column(Boolean, default=False)
     ip_address: Mapped[str | None] = mapped_column(String, nullable=True)
     user_agent: Mapped[str | None] = mapped_column(Text, nullable=True)
+    country: Mapped[str | None] = mapped_column(String, nullable=True)
+    region: Mapped[str | None] = mapped_column(String, nullable=True)
+    city: Mapped[str | None] = mapped_column(String, nullable=True)
+    device_type: Mapped[str | None] = mapped_column(String, nullable=True)
+    device_name: Mapped[str | None] = mapped_column(String, nullable=True)
+    os: Mapped[str | None] = mapped_column(String, nullable=True)
+    browser: Mapped[str | None] = mapped_column(String, nullable=True)
+    method: Mapped[str | None] = mapped_column(String, nullable=True)
+    path: Mapped[str | None] = mapped_column(String, nullable=True)
+    status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
     session_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("sessions.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        Index("ix_activity_effective_created", "effective_user_id", "created_at"),
+        Index("ix_activity_created_at", "created_at"),
+    )
+
+class RequestLog(Base):
+    """Полный журнал HTTP-запросов: кто, откуда, с какого устройства и что делал."""
+    __tablename__ = "request_logs"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    actor_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    method: Mapped[str] = mapped_column(String(16), nullable=False)
+    path: Mapped[str] = mapped_column(String, nullable=False)
+    query: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status_code: Mapped[int] = mapped_column(Integer, nullable=False)
+    duration_ms: Mapped[float] = mapped_column(Float, default=0)
+    ip_address: Mapped[str | None] = mapped_column(String, nullable=True)
+    country: Mapped[str | None] = mapped_column(String, nullable=True)
+    region: Mapped[str | None] = mapped_column(String, nullable=True)
+    city: Mapped[str | None] = mapped_column(String, nullable=True)
+    user_agent: Mapped[str | None] = mapped_column(Text, nullable=True)
+    device_type: Mapped[str | None] = mapped_column(String, nullable=True)
+    device_name: Mapped[str | None] = mapped_column(String, nullable=True)
+    os: Mapped[str | None] = mapped_column(String, nullable=True)
+    browser: Mapped[str | None] = mapped_column(String, nullable=True)
+    referer: Mapped[str | None] = mapped_column(Text, nullable=True)
+    accept_language: Mapped[str | None] = mapped_column(String, nullable=True)
+    is_impersonation: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        Index("ix_request_logs_created_at", "created_at"),
+        Index("ix_request_logs_user_created", "user_id", "created_at"),
+    )
 
 class BotMessage(Base):
     __tablename__ = "bot_messages"
