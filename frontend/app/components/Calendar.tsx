@@ -3,14 +3,16 @@ import { useState, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { format, startOfWeek, addDays, isSameDay } from "date-fns";
 import { ru } from "date-fns/locale";
-import { Plus, Settings, Trash2, CheckCircle2, Circle, BarChart2, StickyNote, AlertCircle, Target } from "lucide-react";
+import { Plus, Settings, Trash2, CheckCircle2, Circle, BarChart2, StickyNote, AlertCircle, Target, MessageCircle } from "lucide-react";
 import Link from "next/link";
 import { useAuth } from "../providers/AuthProvider";
 import { AdminShield } from "./AdminShield";
 import { motion, AnimatePresence } from "framer-motion";
 import confetti from "canvas-confetti";
+import { apiFetch } from "../lib/api";
 
-const API_URL = (process.env.NEXT_PUBLIC_API_URL || "").replace(/\/$/, "");
+const subjectsCacheKey = (userId?: string) => `calendar_subjects_cache_v1_${userId || "anon"}`;
+const weekCacheKey = (weekStart: string, userId?: string) => `calendar_tasks_cache_v1_${userId || "anon"}_${weekStart}`;
 
 type Subject = { id: string; name: string; color: string };
 type Task = {
@@ -56,6 +58,9 @@ export function Calendar() {
 
   const [toast, setToast] = useState<{ msg: string; type: "success" | "error" } | null>(null);
   const [confirmDeleteIds, setConfirmDeleteIds] = useState<string[] | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const weekKey = format(startOfWeek(currentDate, { weekStartsOn: 1 }), "yyyy-MM-dd");
 
   useEffect(() => { setMounted(true); }, []);
 
@@ -63,26 +68,51 @@ export function Calendar() {
     setToast({ msg, type });
     setTimeout(() => setToast(null), 3000);
   };
-  const getToken = () => sessionStorage.getItem("impersonation_token") || localStorage.getItem("access_token");
 
   const fetchData = async () => {
-    const token = getToken();
-    if (!token) return;
-    const [tRes, sRes] = await Promise.all([
-      fetch(`${API_URL}/tasks/`, { headers: { Authorization: `Bearer ${token}` } }),
-      fetch(`${API_URL}/subjects/`, { headers: { Authorization: `Bearer ${token}` } }),
-    ]);
-    if (tRes.ok) setTasks(await tRes.json());
-    if (sRes.ok) setSubjects(await sRes.json());
+    const weekStart = startOfWeek(currentDate, { weekStartsOn: 1 });
+    const from = weekStart.toISOString();
+    const to = addDays(weekStart, 7).toISOString();
+    try {
+      // Один запрос вместо двух + только текущая неделя вместо всех задач.
+      const res = await apiFetch(`/tasks/calendar?from_date=${encodeURIComponent(from)}&to_date=${encodeURIComponent(to)}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      setTasks(data.tasks || []);
+      setSubjects(data.subjects || []);
+      try {
+        sessionStorage.setItem(weekCacheKey(weekKey, user?.id), JSON.stringify(data.tasks || []));
+        sessionStorage.setItem(subjectsCacheKey(user?.id), JSON.stringify(data.subjects || []));
+      } catch {}
+    } catch {
+      // сеть недоступна — остаёмся на кэше
+    } finally {
+      setLoading(false);
+    }
   };
 
-  useEffect(() => { fetchData(); }, []);
+  useEffect(() => {
+    // Мгновенно показываем кэш прошлой загрузки, затем обновляем в фоне.
+    try {
+      const cachedSubjects = sessionStorage.getItem(subjectsCacheKey(user?.id));
+      if (cachedSubjects) setSubjects(JSON.parse(cachedSubjects));
+      const cachedTasks = sessionStorage.getItem(weekCacheKey(weekKey, user?.id));
+      if (cachedTasks) {
+        setTasks(JSON.parse(cachedTasks));
+        setLoading(false);
+      } else {
+        setLoading(true);
+      }
+    } catch {}
+
+    fetchData();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [weekKey, user?.id]);
 
   const handleSaveTask = async (e: React.FormEvent) => {
     e.preventDefault();
-    const token = getToken();
     const method = editingTaskId ? "PUT" : "POST";
-    const url = editingTaskId ? `${API_URL}/tasks/${editingTaskId}` : `${API_URL}/tasks/`;
+    const url = editingTaskId ? `/tasks/${editingTaskId}` : `/tasks/`;
     const payload = {
       title: subjects.find(s => s.id === newSubjectId)?.name || "Занятие",
       start_at: new Date(newDate).toISOString(),
@@ -92,9 +122,9 @@ export function Calendar() {
       is_deadline: isDeadline,
       reminder_offsets: reminderOffsets,
     };
-    const res = await fetch(url, {
+    const res = await apiFetch(url, {
       method,
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
     if (res.ok) {
@@ -116,13 +146,12 @@ export function Calendar() {
     // Оптимистичное обновление всех задач в группе
     setTasks(tasks.map(t => groupedTask.ids.includes(t.id) ? { ...t, status: newStatus } : t));
     
-    const token = getToken();
     let lastStreak = undefined;
     
     for (const id of groupedTask.ids) {
-      const res = await fetch(`${API_URL}/tasks/${id}`, {
+      const res = await apiFetch(`/tasks/${id}`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status: newStatus }),
       });
       if (res.ok && newStatus === "done") {
@@ -138,9 +167,8 @@ export function Calendar() {
 
   const handleDeleteTask = async () => {
     if (!confirmDeleteIds) return;
-    const token = getToken();
     for (const id of confirmDeleteIds) {
-      await fetch(`${API_URL}/tasks/${id}`, { method: "DELETE", headers: { Authorization: `Bearer ${token}` } });
+      await apiFetch(`/tasks/${id}`, { method: "DELETE" });
     }
     setConfirmDeleteIds(null);
     fetchData();
@@ -282,6 +310,9 @@ export function Calendar() {
         <h1 className="text-xl md:text-2xl font-bold text-gray-800">Мой план</h1>
         <div className="flex gap-2 items-center">
           <AdminShield role={user?.role} />
+          <Link href="/chat" className="p-2.5 bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm transition-colors" title="Чат">
+            <MessageCircle size={20} />
+          </Link>
           <Link href="/exams" className="p-2.5 bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm transition-colors" title="Трекер пробников">
             <Target size={20} />
           </Link>
@@ -321,7 +352,22 @@ export function Calendar() {
         ))}
       </div>
 
-      {renderDays()}
+      {loading && tasks.length === 0 ? (
+        <div className="flex flex-col md:grid md:grid-cols-7 gap-3 mt-4 animate-pulse">
+          {Array.from({ length: 7 }).map((_, i) => (
+            <div key={i} className="bg-white border rounded-2xl p-3 min-h-[100px] md:min-h-[450px]">
+              <div className="h-3 w-14 bg-gray-100 rounded mx-auto mb-2" />
+              <div className="h-6 w-8 bg-gray-100 rounded mx-auto mb-4" />
+              <div className="space-y-2">
+                <div className="h-16 bg-gray-50 rounded-xl" />
+                <div className="h-16 bg-gray-50 rounded-xl" />
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : (
+        renderDays()
+      )}
 
       {mounted && createPortal(
         <button
