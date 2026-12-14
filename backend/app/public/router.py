@@ -15,4 +15,4 @@ async def public_stats(token: str, period: str = "month", db: AsyncSession = Dep
         raise HTTPException(404, "Статистика не найдена")
     
     stats = await _build_stats(user.id, period, db)
-    return {"email": user.email, "stats": stats}
+    return {"name": user.username or user.email or "Ученик", "stats": stats}
