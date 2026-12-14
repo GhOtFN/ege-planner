@@ -1,12 +1,11 @@
 "use client";
 import { useState, useEffect } from "react";
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from "recharts";
-import { ArrowLeft, Plus, Target, Trash2 } from "lucide-react";
+import { ArrowLeft, Plus, Target, MessageCircle } from "lucide-react";
 import Link from "next/link";
 import { format } from "date-fns";
 import { ru } from "date-fns/locale";
-
-const API_URL = (process.env.NEXT_PUBLIC_API_URL || "").replace(/\/$/, "");
+import { apiFetch } from "../lib/api";
 
 export default function ExamsPage() {
   const [exams, setExams] = useState<any[]>([]);
@@ -19,13 +18,11 @@ export default function ExamsPage() {
   const [score, setScore] = useState("");
 
   const [toast, setToast] = useState<string | null>(null);
-  const getToken = () => sessionStorage.getItem("impersonation_token") || localStorage.getItem("access_token");
 
   const fetchData = async () => {
-    const token = getToken(); if (!token) return;
     const [eRes, sRes] = await Promise.all([
-      fetch(`${API_URL}/tasks/mock-exams`, { headers: { Authorization: `Bearer ${token}` } }),
-      fetch(`${API_URL}/subjects/`, { headers: { Authorization: `Bearer ${token}` } })
+      apiFetch("/tasks/mock-exams"),
+      apiFetch("/subjects/"),
     ]);
     if (eRes.ok) setExams(await eRes.json());
     if (sRes.ok) setSubjects(await sRes.json());
@@ -35,10 +32,9 @@ export default function ExamsPage() {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    const token = getToken();
-    const res = await fetch(`${API_URL}/tasks/mock-exams`, {
+    const res = await apiFetch("/tasks/mock-exams", {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ subject_id: subjectId, date, score: Number(score) })
     });
     if (res.ok) {
@@ -66,9 +62,14 @@ export default function ExamsPage() {
           <Link href="/" className="p-2 bg-gray-100 rounded-xl hover:bg-gray-200"><ArrowLeft size={20}/></Link>
           <h1 className="text-xl md:text-2xl font-bold text-gray-800">Трекер пробников</h1>
         </div>
-        <button onClick={() => { setIsModalOpen(true); setSubjectId(subjects[0]?.id || ""); }} className="flex items-center gap-2 bg-black text-white px-4 py-2 rounded-xl hover:bg-gray-800">
-          <Plus size={18} /> Добавить
-        </button>
+        <div className="flex items-center gap-2">
+          <Link href="/chat" className="p-2 bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm" title="Чат">
+            <MessageCircle size={20} />
+          </Link>
+          <button onClick={() => { setIsModalOpen(true); setSubjectId(subjects[0]?.id || ""); }} className="flex items-center gap-2 bg-black text-white px-4 py-2 rounded-xl hover:bg-gray-800">
+            <Plus size={18} /> Добавить
+          </button>
+        </div>
       </div>
 
       <div className="bg-white p-4 md:p-6 rounded-2xl shadow-sm border mb-6">
