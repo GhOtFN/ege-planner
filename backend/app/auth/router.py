@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import select, delete
+from sqlalchemy import select, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from passlib.context import CryptContext
 from datetime import datetime, timezone, timedelta
@@ -13,77 +13,133 @@ from app.auth.jwt import create_access_token, create_refresh_token, decode_refre
 from app.auth.deps import get_current_user
 from app.bot.bot import bot, send_notification
 from app.activity.utils import log_action
+from app.activity.userinfo import get_client_ip, parse_user_agent, geo_from_headers
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 import hashlib
 import secrets
+import re
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+USERNAME_RE = re.compile(r"^[a-zA-Z0-9_.-]{3,32}$")
+
 def hash_refresh(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
-@router.post("/register", response_model=TokenResponse)
-async def register(data: UserRegister, request: Request, db: AsyncSession = Depends(get_db)):
-    existing = await db.execute(select(User).where(User.email == data.email))
-    if existing.scalar_one_or_none():
-        raise HTTPException(400, "Email already registered")
+def _user_payload(user: User) -> dict:
+    return {
+        "id": str(user.id),
+        "email": user.email,
+        "username": user.username,
+        "role": user.role,
+    }
 
-    user = User(email=data.email, password_hash=pwd_context.hash(data.password))
-    db.add(user)
-    await db.flush()
-
+async def _new_session(db: AsyncSession, request: Request, user: User) -> tuple[str, str, Session]:
+    """Создаёт access/refresh токены и запись сессии с полными данными об устройстве."""
     access = create_access_token(str(user.id))
     refresh = create_refresh_token(str(user.id))
+    ip = getattr(request.state, "client_ip", None) or get_client_ip(request)
+    device = parse_user_agent(request.headers.get("User-Agent"))
+    geo = getattr(request.state, "geo", None) or geo_from_headers(request.headers)
 
     session = Session(
         user_id=user.id,
         refresh_token_hash=hash_refresh(refresh),
-        device_name=request.headers.get("User-Agent", "")[:100],
+        device_name=(device.get("device_name") or request.headers.get("User-Agent", ""))[:100],
         user_agent=request.headers.get("User-Agent"),
-        ip_address=request.client.host if request.client else None,
+        ip_address=ip,
+        country=geo.get("country"),
+        region=geo.get("region"),
+        city=geo.get("city"),
+        device_type=device.get("device_type"),
+        os=device.get("os"),
+        browser=device.get("browser"),
         expires_at=datetime.now(timezone.utc) + timedelta(days=30),
     )
     db.add(session)
-    
+    await db.flush()
+    request.state.session_id = session.id
+    return access, refresh, session
+
+@router.post("/register", response_model=TokenResponse)
+async def register(data: UserRegister, request: Request, db: AsyncSession = Depends(get_db)):
+    identifier = data.identifier.lower()
+    if not identifier:
+        raise HTTPException(400, "Укажите логин или email")
+    if len(data.password) < 6:
+        raise HTTPException(400, "Пароль должен быть не короче 6 символов")
+
+    is_email = bool(EMAIL_RE.match(identifier))
+    email = identifier if is_email else None
+    username = None if is_email else identifier
+
+    if not is_email and not USERNAME_RE.match(identifier):
+        raise HTTPException(400, "Логин: 3–32 символа, буквы, цифры, точка, дефис или подчёркивание")
+
+    if email:
+        existing = await db.execute(select(User).where(func.lower(User.email) == email))
+        if existing.scalar_one_or_none():
+            raise HTTPException(400, "Этот email уже зарегистрирован")
+        # Для email-регистрации тоже создаём удобный логин
+        base = re.sub(r"[^a-zA-Z0-9_.-]", "", identifier.split("@")[0])[:24] or "user"
+        candidate = base
+        for _ in range(20):
+            taken = await db.execute(select(User.id).where(func.lower(User.username) == candidate.lower()))
+            if not taken.scalar_one_or_none():
+                username = candidate
+                break
+            candidate = f"{base}{secrets.randbelow(9000) + 1000}"
+    else:
+        existing = await db.execute(select(User).where(func.lower(User.username) == username))
+        if existing.scalar_one_or_none():
+            raise HTTPException(400, "Этот логин уже занят")
+
+    user = User(email=email, username=username, password_hash=pwd_context.hash(data.password))
+    db.add(user)
+    await db.flush()
+
+    access, refresh, _ = await _new_session(db, request, user)
+
     request.state.user_id = user.id
-    await log_action(request, db, "USER_REGISTER")
+    await log_action(request, db, "USER_REGISTER", entity_type="user", entity_id=str(user.id))
     await db.commit()
 
     return TokenResponse(
         access_token=access, 
         refresh_token=refresh, 
-        user={"id": str(user.id), "email": user.email, "role": user.role}
+        user=_user_payload(user)
     )
 
 @router.post("/login", response_model=TokenResponse)
 async def login(data: UserLogin, request: Request, db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(User).where(User.email == data.email))
+    identifier = data.identifier.lower()
+    if not identifier:
+        raise HTTPException(401, "Неверный логин или пароль")
+
+    result = await db.execute(
+        select(User).where(
+            or_(
+                func.lower(User.email) == identifier,
+                func.lower(User.username) == identifier,
+            )
+        )
+    )
     user = result.scalar_one_or_none()
     if not user or not pwd_context.verify(data.password, user.password_hash):
-        raise HTTPException(401, "Invalid credentials")
+        raise HTTPException(401, "Неверный логин или пароль")
 
-    access = create_access_token(str(user.id))
-    refresh = create_refresh_token(str(user.id))
+    access, refresh, _ = await _new_session(db, request, user)
 
-    session = Session(
-        user_id=user.id,
-        refresh_token_hash=hash_refresh(refresh),
-        device_name=request.headers.get("User-Agent", "")[:100],
-        user_agent=request.headers.get("User-Agent"),
-        ip_address=request.client.host if request.client else None,
-        expires_at=datetime.now(timezone.utc) + timedelta(days=30),
-    )
-    db.add(session)
-    
     request.state.user_id = user.id
-    await log_action(request, db, "USER_LOGIN")
+    await log_action(request, db, "USER_LOGIN", entity_type="user", entity_id=str(user.id))
     await db.commit()
 
     return TokenResponse(
         access_token=access, 
         refresh_token=refresh, 
-        user={"id": str(user.id), "email": user.email, "role": user.role}
+        user=_user_payload(user)
     )
 
 @router.post("/refresh")
@@ -93,36 +149,48 @@ async def refresh_token(data: RefreshRequest, request: Request, db: AsyncSession
         raise HTTPException(401, "Invalid refresh token")
 
     token_hash = hash_refresh(data.refresh_token)
-    result = await db.execute(select(Session).where(Session.refresh_token_hash == token_hash, Session.revoked_at.is_(None)))
-    session = result.scalar_one_or_none()
-
-    if not session or session.expires_at < datetime.now(timezone.utc):
-        if session:
-            await db.execute(delete(Session).where(Session.user_id == session.user_id))
-            await db.commit()
-        raise HTTPException(401, "Invalid or reused refresh token")
-
-    session.revoked_at = datetime.now(timezone.utc)
-    new_refresh = create_refresh_token(str(session.user_id))
-    new_session = Session(
-        user_id=session.user_id,
-        refresh_token_hash=hash_refresh(new_refresh),
-        device_name=session.device_name,
-        user_agent=session.user_agent,
-        ip_address=request.client.host if request.client else None,
-        expires_at=datetime.now(timezone.utc) + timedelta(days=30),
+    result = await db.execute(
+        select(Session)
+        .where(Session.refresh_token_hash == token_hash, Session.revoked_at.is_(None))
+        .order_by(Session.created_at.desc())
+        .limit(1)
     )
-    db.add(new_session)
+    session = result.scalars().first()
+
+    now = datetime.now(timezone.utc)
+    expires_at = session.expires_at if session else None
+    if expires_at is not None and expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if not session or expires_at < now:
+        if session:
+            session.revoked_at = now
+            await db.commit()
+        raise HTTPException(401, "Сессия истекла, войдите снова")
+
+    # Refresh-токен НЕ ротируется: это убирает гонки при нескольких вкладках
+    # и внезапные разлогины при переходах между страницами.
+    session.last_active_at = now
+    session.expires_at = now + timedelta(days=30)
+    request.state.user_id = session.user_id
+    request.state.session_id = session.id
+    if session.impersonator_id:
+        request.state.impersonator_id = session.impersonator_id
+
+    await log_action(request, db, "TOKEN_REFRESH", entity_type="session", entity_id=str(session.id))
     await db.commit()
 
-    access = create_access_token(str(session.user_id))
-    return {"access_token": access, "refresh_token": new_refresh}
+    access = create_access_token(
+        str(session.user_id),
+        impersonator_id=str(session.impersonator_id) if session.impersonator_id else None,
+    )
+    return {"access_token": access, "refresh_token": data.refresh_token}
 
 @router.get("/me")
 async def me(current: User = Depends(get_current_user)):
     return {
         "id": str(current.id),
         "email": current.email,
+        "username": current.username,
         "role": current.role,
         "telegram_id": current.telegram_id,
         "notification_offset": current.notification_offset,
@@ -135,6 +203,12 @@ async def me(current: User = Depends(get_current_user)):
 
 @router.patch("/me")
 async def update_me(data: UserUpdate, request: Request, current: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    before = {
+        "notification_offset": current.notification_offset,
+        "timezone": current.timezone,
+        "exam_dates": current.exam_dates,
+        "weekly_template": current.weekly_template,
+    }
     if data.notification_offset is not None:
         current.notification_offset = data.notification_offset
     if data.timezone is not None:
@@ -144,7 +218,34 @@ async def update_me(data: UserUpdate, request: Request, current: User = Depends(
     if data.weekly_template is not None:
         current.weekly_template = data.weekly_template # <--- СОХРАНЯЕМ ШАБЛОН
         
-    await log_action(request, db, "SETTINGS_UPDATE")
+    await log_action(
+        request, db, "SETTINGS_UPDATE",
+        entity_type="user", entity_id=str(current.id),
+        before_state=before,
+        after_state={"notification_offset": current.notification_offset, "timezone": current.timezone},
+    )
+    await db.commit()
+    return {"ok": True}
+
+@router.post("/logout")
+async def logout(data: RefreshRequest, request: Request, current: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    if data.refresh_token:
+        token_hash = hash_refresh(data.refresh_token)
+        result = await db.execute(
+            select(Session)
+            .where(
+                Session.refresh_token_hash == token_hash,
+                Session.user_id == current.id,
+                Session.revoked_at.is_(None),
+            )
+            .order_by(Session.created_at.desc())
+            .limit(1)
+        )
+        session = result.scalars().first()
+        if session:
+            session.revoked_at = datetime.now(timezone.utc)
+            request.state.session_id = session.id
+    await log_action(request, db, "USER_LOGOUT", entity_type="user", entity_id=str(current.id))
     await db.commit()
     return {"ok": True}
 
@@ -156,7 +257,7 @@ async def change_password(data: PasswordChange, request: Request, current: User 
         raise HTTPException(400, "Новый пароль слишком короткий")
     
     current.password_hash = pwd_context.hash(data.new_password)
-    await log_action(request, db, "PASSWORD_CHANGE")
+    await log_action(request, db, "PASSWORD_CHANGE", entity_type="user", entity_id=str(current.id))
     await db.commit()
     return {"ok": True}
 
@@ -187,7 +288,9 @@ async def link_telegram(data: TelegramLinkRequest, request: Request, current: Us
     return {"ok": True, "telegram_id": current.telegram_id}
 
 @router.post("/test-telegram")
-async def test_telegram(current: User = Depends(get_current_user)):
+async def test_telegram(request: Request, current: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    await log_action(request, db, "TELEGRAM_TEST", entity_type="user", entity_id=str(current.id))
+    await db.commit()
     if not current.telegram_id:
         raise HTTPException(400, "Telegram не привязан")
     try:
@@ -210,14 +313,15 @@ async def test_telegram(current: User = Depends(get_current_user)):
     return {"ok": True}
 
 @router.post("/share-token")
-async def generate_share_token(current: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def generate_share_token(request: Request, current: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     if not current.share_token:
         current.share_token = secrets.token_urlsafe(16)
+        await log_action(request, db, "SHARE_TOKEN_CREATE", entity_type="user", entity_id=str(current.id))
         await db.commit()
     return {"token": current.share_token}
 
 @router.post("/push-subscribe")
-async def subscribe_push(data: PushSubscriptionCreate, current: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def subscribe_push(data: PushSubscriptionCreate, request: Request, current: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     res = await db.execute(select(PushSubscription).where(PushSubscription.endpoint == data.endpoint))
     sub = res.scalar_one_or_none()
     if not sub:
@@ -226,12 +330,15 @@ async def subscribe_push(data: PushSubscriptionCreate, current: User = Depends(g
         sub.user_id = current.id
         sub.p256dh = data.keys.p256dh
         sub.auth = data.keys.auth
+    await log_action(request, db, "PUSH_SUBSCRIBE", entity_type="user", entity_id=str(current.id))
     await db.commit()
     return {"ok": True}
 
 @router.post("/test-push")
-async def test_push(current: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def test_push(request: Request, current: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     from app.config import settings
+    await log_action(request, db, "PUSH_TEST", entity_type="user", entity_id=str(current.id))
+    await db.commit()
     if not settings.vapid_private_key:
         raise HTTPException(500, "VAPID-ключи не настроены на сервере.")
     
