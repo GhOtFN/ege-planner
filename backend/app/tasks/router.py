@@ -48,11 +48,8 @@ async def create_task(
     await db.commit()
     return {"id": str(task.id)}
 
-@router.get("/")
-async def list_tasks(current: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(Task).where(Task.user_id == current.id).order_by(Task.start_at))
-    tasks = result.scalars().all()
-    return [{
+def _serialize_task(t: Task) -> dict:
+    return {
         "id": str(t.id), 
         "title": t.title, 
         "start_at": t.start_at.isoformat(), 
@@ -62,7 +59,45 @@ async def list_tasks(current: User = Depends(get_current_user), db: AsyncSession
         "notes": t.notes,
         "is_deadline": t.is_deadline,
         "recurrence_rule": t.recurrence_rule
-    } for t in tasks]
+    }
+
+def _serialize_subject(s: Subject) -> dict:
+    return {"id": str(s.id), "name": s.name, "color": s.color}
+
+async def _tasks_query(user_id: UUID, db: AsyncSession, from_date: datetime | None, to_date: datetime | None):
+    query = select(Task).where(Task.user_id == user_id)
+    if from_date:
+        query = query.where(Task.start_at >= from_date)
+    if to_date:
+        query = query.where(Task.start_at < to_date)
+    query = query.order_by(Task.start_at)
+    result = await db.execute(query)
+    return result.scalars().all()
+
+@router.get("/")
+async def list_tasks(
+    from_date: datetime | None = None,
+    to_date: datetime | None = None,
+    current: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    tasks = await _tasks_query(current.id, db, from_date, to_date)
+    return [_serialize_task(t) for t in tasks]
+
+@router.get("/calendar")
+async def calendar_bootstrap(
+    from_date: datetime | None = None,
+    to_date: datetime | None = None,
+    current: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Один запрос вместо двух: задачи за нужную неделю + предметы."""
+    tasks = await _tasks_query(current.id, db, from_date, to_date)
+    subjects_res = await db.execute(select(Subject).where(Subject.user_id == current.id).order_by(Subject.name))
+    return {
+        "tasks": [_serialize_task(t) for t in tasks],
+        "subjects": [_serialize_subject(s) for s in subjects_res.scalars().all()],
+    }
 
 @router.put("/{task_id}")
 async def update_task(
@@ -126,6 +161,7 @@ async def delete_task(
 @router.post("/apply-template")
 async def apply_template(
     data: ApplyTemplateRequest, 
+    request: Request,
     current: User = Depends(get_current_user), 
     db: AsyncSession = Depends(get_db)
 ):
@@ -164,6 +200,8 @@ async def apply_template(
             db.add(Reminder(task_id=task.id, offset_min=current.notification_offset))
             created += 1
     
+    await log_action(request, db, "TEMPLATE_APPLY", entity_type="user", entity_id=str(current.id),
+                     after_state={"created": created, "weeks": data.weeks})
     await db.commit()
     return {"ok": True, "created": created}
 
@@ -174,6 +212,7 @@ async def apply_template(
 @router.post("/mock-exams")
 async def create_mock_exam(
     data: MockExamCreate, 
+    request: Request,
     current: User = Depends(get_current_user), 
     db: AsyncSession = Depends(get_db)
 ):
@@ -185,6 +224,9 @@ async def create_mock_exam(
         max_score=data.max_score
     )
     db.add(exam)
+    await db.flush()
+    await log_action(request, db, "MOCK_EXAM_CREATE", entity_type="mock_exam", entity_id=str(exam.id),
+                     after_state={"score": data.score, "date": str(data.date)})
     await db.commit()
     return {"ok": True, "id": str(exam.id)}
 
