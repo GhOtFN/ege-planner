@@ -1,6 +1,7 @@
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
+from uuid import UUID
 from app.db import get_db
 from app.models import User
 from app.auth.jwt import decode_access
@@ -19,8 +20,13 @@ async def get_current_user(
     payload = decode_access(token)
     if not payload:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
-    
-    user = await db.get(User, payload["sub"])
+
+    try:
+        user_id = UUID(str(payload["sub"]))
+    except (KeyError, ValueError, TypeError):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
+
+    user = await db.get(User, user_id)
     if not user:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "User not found")
     
