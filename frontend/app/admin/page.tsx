@@ -2,16 +2,16 @@
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "../providers/AuthProvider";
-import { Shield, LogIn, ShieldAlert, ShieldCheck, Users, Activity, MessageCircle, Send, Bell, X } from "lucide-react";
-
-const API_URL = (process.env.NEXT_PUBLIC_API_URL || "").replace(/\/$/, "");
+import { Shield, LogIn, ShieldAlert, ShieldCheck, Users, Activity, MessageCircle, Send, Bell, X, Globe2, MonitorSmartphone } from "lucide-react";
+import { apiFetch } from "../lib/api";
 
 export default function AdminPage() {
   const { user } = useAuth();
   const router = useRouter();
-  const [tab, setTab] = useState<"users" | "logs" | "chat">("users");
+  const [tab, setTab] = useState<"users" | "logs" | "requests" | "chat">("users");
   const [users, setUsers] = useState<any[]>([]);
   const [logs, setLogs] = useState<any[]>([]);
+  const [requestLogs, setRequestLogs] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
 
   // Модалка действий
@@ -35,11 +35,9 @@ export default function AdminPage() {
   };
 
   const fetchData = async () => {
-    const token = localStorage.getItem("access_token");
-    const headers = { Authorization: `Bearer ${token}` };
     const [usersRes, logsRes] = await Promise.all([
-      fetch(`${API_URL}/admin/users`, { headers }),
-      fetch(`${API_URL}/admin/logs`, { headers }),
+      apiFetch("/admin/users"),
+      apiFetch("/admin/logs"),
     ]);
     if (usersRes.ok && logsRes.ok) {
       setUsers(await usersRes.json());
@@ -51,22 +49,26 @@ export default function AdminPage() {
     setLoading(false);
   };
 
+  const fetchRequestLogs = async () => {
+    const res = await apiFetch("/admin/request-logs");
+    if (res.ok) setRequestLogs(await res.json());
+  };
+
   useEffect(() => { fetchData(); }, []);
 
   const loadChat = async (u: any) => {
     setChatUser(u);
     setTab("chat");
-    const token = localStorage.getItem("access_token");
-    const res = await fetch(`${API_URL}/admin/bot-messages/${u.id}`, { headers: { Authorization: `Bearer ${token}` } });
+    const res = await apiFetch(`/admin/bot-messages/${u.id}`);
     if (res.ok) setMessages(await res.json());
   };
 
   const sendPush = async () => {
     if (!pushTitle || !pushBody) return showToast("Заполните заголовок и текст", "error");
     setSending(true);
-    const res = await fetch(`${API_URL}/admin/send-push/${chatUser.id}`, {
+    const res = await apiFetch(`/admin/send-push/${chatUser.id}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${localStorage.getItem("access_token")}` },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ title: pushTitle, body: pushBody }),
     });
     if (res.ok) {
@@ -81,9 +83,9 @@ export default function AdminPage() {
   const sendTg = async () => {
     if (!tgText) return;
     setSending(true);
-    const res = await fetch(`${API_URL}/admin/send-telegram/${chatUser.id}`, {
+    const res = await apiFetch(`/admin/send-telegram/${chatUser.id}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${localStorage.getItem("access_token")}` },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text: tgText }),
     });
     if (res.ok) {
@@ -99,15 +101,14 @@ export default function AdminPage() {
   const handleAction = async () => {
     if (!actionModal || !password) return;
     setActionLoading(true);
-    const token = localStorage.getItem("access_token");
     let endpoint = "";
     if (actionModal.type === "impersonate") endpoint = `/admin/impersonate/${actionModal.userId}`;
     if (actionModal.type === "grant") endpoint = `/admin/grant-admin/${actionModal.userId}`;
     if (actionModal.type === "revoke") endpoint = `/admin/revoke-admin/${actionModal.userId}`;
 
-    const res = await fetch(`${API_URL}${endpoint}`, {
+    const res = await apiFetch(endpoint, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ password }),
     });
 
@@ -165,9 +166,15 @@ export default function AdminPage() {
         <button onClick={() => setTab("logs")} className={`pb-2 px-2 flex items-center gap-2 font-medium ${tab === "logs" ? "border-b-2 border-blue-600 text-blue-600" : "text-gray-500"}`}>
           <Activity size={18} /> Журнал действий
         </button>
+        <button
+          onClick={() => { setTab("requests"); fetchRequestLogs(); }}
+          className={`pb-2 px-2 flex items-center gap-2 font-medium ${tab === "requests" ? "border-b-2 border-blue-600 text-blue-600" : "text-gray-500"}`}
+        >
+          <Globe2 size={18} /> HTTP-запросы
+        </button>
         {chatUser && (
           <button onClick={() => setTab("chat")} className={`pb-2 px-2 flex items-center gap-2 font-medium ${tab === "chat" ? "border-b-2 border-blue-600 text-blue-600" : "text-gray-500"}`}>
-            <MessageCircle size={18} /> Чат: {chatUser.email}
+            <MessageCircle size={18} /> Чат: {chatUser.username || chatUser.email}
           </button>
         )}
       </div>
@@ -177,7 +184,7 @@ export default function AdminPage() {
           <table className="w-full text-left">
             <thead className="bg-gray-50 border-b">
               <tr>
-                <th className="p-4 font-medium text-gray-600">Email</th>
+                <th className="p-4 font-medium text-gray-600">Пользователь</th>
                 <th className="p-4 font-medium text-gray-600">Роль</th>
                 <th className="p-4 font-medium text-gray-600">Действия</th>
               </tr>
@@ -185,7 +192,10 @@ export default function AdminPage() {
             <tbody>
               {users.map(u => (
                 <tr key={u.id} className="border-b last:border-0 hover:bg-gray-50">
-                  <td className="p-4">{u.email}</td>
+                  <td className="p-4">
+                    <div className="font-medium text-gray-800">{u.username || u.email}</div>
+                    {u.username && u.email && <div className="text-xs text-gray-400">{u.email}</div>}
+                  </td>
                   <td className="p-4">
                     <span className={`px-2 py-1 rounded text-xs font-semibold ${u.role === "superadmin" ? "bg-purple-100 text-purple-700" : u.role === "admin" ? "bg-blue-100 text-blue-700" : "bg-gray-100 text-gray-600"}`}>
                       {u.role}
@@ -196,17 +206,17 @@ export default function AdminPage() {
                       <MessageCircle size={14} /> Чат
                     </button>
                     {u.id !== user?.id && (
-                      <button onClick={() => setActionModal({ type: "impersonate", userId: u.id, email: u.email })} className="flex items-center gap-1 text-sm bg-gray-100 px-3 py-1 rounded hover:bg-gray-200 text-gray-700">
+                      <button onClick={() => setActionModal({ type: "impersonate", userId: u.id, email: u.username || u.email })} className="flex items-center gap-1 text-sm bg-gray-100 px-3 py-1 rounded hover:bg-gray-200 text-gray-700">
                         <LogIn size={14} /> Войти
                       </button>
                     )}
                     {user?.role === "superadmin" && u.role === "user" && (
-                      <button onClick={() => setActionModal({ type: "grant", userId: u.id, email: u.email })} className="flex items-center gap-1 text-sm bg-blue-50 px-3 py-1 rounded text-blue-700 hover:bg-blue-100">
+                      <button onClick={() => setActionModal({ type: "grant", userId: u.id, email: u.username || u.email })} className="flex items-center gap-1 text-sm bg-blue-50 px-3 py-1 rounded text-blue-700 hover:bg-blue-100">
                         <ShieldCheck size={14} /> Дать админа
                       </button>
                     )}
                     {user?.role === "superadmin" && u.role === "admin" && (
-                      <button onClick={() => setActionModal({ type: "revoke", userId: u.id, email: u.email })} className="flex items-center gap-1 text-sm bg-red-50 px-3 py-1 rounded text-red-700 hover:bg-red-100">
+                      <button onClick={() => setActionModal({ type: "revoke", userId: u.id, email: u.username || u.email })} className="flex items-center gap-1 text-sm bg-red-50 px-3 py-1 rounded text-red-700 hover:bg-red-100">
                         <ShieldAlert size={14} /> Забрать админа
                       </button>
                     )}
@@ -226,7 +236,8 @@ export default function AdminPage() {
                 <th className="p-4 font-medium text-gray-600">Время</th>
                 <th className="p-4 font-medium text-gray-600">Кто</th>
                 <th className="p-4 font-medium text-gray-600">Действие</th>
-                <th className="p-4 font-medium text-gray-600">IP</th>
+                <th className="p-4 font-medium text-gray-600">IP и гео</th>
+                <th className="p-4 font-medium text-gray-600">Устройство</th>
               </tr>
             </thead>
             <tbody>
@@ -245,8 +256,65 @@ export default function AdminPage() {
                   </td>
                   <td className="p-4">
                     <span className="px-2 py-1 rounded text-xs font-semibold bg-gray-100 text-gray-800">{log.action}</span>
+                    {log.path && (
+                      <div className="text-[11px] text-gray-400 mt-1">
+                        {log.method} {log.path}{log.status_code ? ` · ${log.status_code}` : ""}
+                      </div>
+                    )}
                   </td>
-                  <td className="p-4 text-xs text-gray-500">{log.ip_address || "—"}</td>
+                  <td className="p-4 text-xs text-gray-500">
+                    <div className="font-mono">{log.ip_address || "—"}</div>
+                    <div className="text-gray-400">{[log.country, log.city].filter(Boolean).join(", ") || "—"}</div>
+                  </td>
+                  <td className="p-4 text-xs text-gray-500">
+                    <div className="flex items-center gap-1">
+                      <MonitorSmartphone size={14} className="text-gray-400" />
+                      {[log.browser, log.os].filter(Boolean).join(" / ") || log.device_type || "—"}
+                    </div>
+                    {log.device_name && <div className="text-gray-400 max-w-[180px] truncate">{log.device_name}</div>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {tab === "requests" && (
+        <div className="bg-white rounded-xl shadow overflow-x-auto">
+          <table className="w-full text-left text-sm min-w-[900px]">
+            <thead className="bg-gray-50 border-b">
+              <tr>
+                <th className="p-4 font-medium text-gray-600">Время</th>
+                <th className="p-4 font-medium text-gray-600">Кто</th>
+                <th className="p-4 font-medium text-gray-600">Запрос</th>
+                <th className="p-4 font-medium text-gray-600">IP и гео</th>
+                <th className="p-4 font-medium text-gray-600">Устройство</th>
+              </tr>
+            </thead>
+            <tbody>
+              {requestLogs.length === 0 && (
+                <tr><td colSpan={5} className="p-8 text-center text-gray-400">Записей пока нет</td></tr>
+              )}
+              {requestLogs.map(log => (
+                <tr key={log.id} className="border-b last:border-0 hover:bg-gray-50">
+                  <td className="p-4 whitespace-nowrap text-xs text-gray-500">{new Date(log.created_at).toLocaleString("ru-RU")}</td>
+                  <td className="p-4 text-xs font-medium text-gray-700">{log.user}</td>
+                  <td className="p-4">
+                    <div className="flex items-center gap-2">
+                      <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${log.status_code >= 400 ? "bg-red-50 text-red-600" : "bg-green-50 text-green-700"}`}>{log.status_code}</span>
+                      <span className="font-mono text-xs text-gray-700">{log.method} {log.path}</span>
+                    </div>
+                    <div className="text-[11px] text-gray-400 mt-0.5">{log.duration_ms} ms{log.is_impersonation ? " · имперсонация" : ""}</div>
+                  </td>
+                  <td className="p-4 text-xs text-gray-500">
+                    <div className="font-mono">{log.ip_address || "—"}</div>
+                    <div className="text-gray-400">{[log.country, log.city].filter(Boolean).join(", ") || "—"}</div>
+                  </td>
+                  <td className="p-4 text-xs text-gray-500">
+                    <div>{[log.browser, log.os].filter(Boolean).join(" / ") || log.device_type || "—"}</div>
+                    {log.device_name && <div className="text-gray-400 max-w-[200px] truncate">{log.device_name}</div>}
+                  </td>
                 </tr>
               ))}
             </tbody>
