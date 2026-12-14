@@ -27,7 +27,7 @@ export default function PublicSharePage() {
       <div className="bg-white p-8 rounded-3xl shadow-xl max-w-md w-full text-center border">
         <Trophy size={48} className="mx-auto text-yellow-400 mb-4" />
         <h1 className="text-2xl font-bold text-gray-800 mb-1">Успехи в подготовке!</h1>
-        <p className="text-gray-500 text-sm mb-6">{data.email} готовится к ЕГЭ</p>
+        <p className="text-gray-500 text-sm mb-6">{data.name} готовится к ЕГЭ</p>
         
         <div className="bg-blue-50 p-4 rounded-2xl mb-6 inline-flex items-center gap-3 w-full justify-center">
           <Clock size={24} className="text-blue-600" />
