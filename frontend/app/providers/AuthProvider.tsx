@@ -1,76 +1,135 @@
 "use client";
-import { createContext, useContext, useEffect, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { usePathname } from "next/navigation";
 import { AuthScreen } from "../components/AuthScreen";
-
-const API_URL = (process.env.NEXT_PUBLIC_API_URL || "").replace(/\/$/, "");
-
+import { apiFetch, clearTokens, getLastRefreshError, getRefreshToken, logoutSession } from "../lib/api";
 
 export type User = { 
   id: string; 
-  email: string; 
+  email: string | null; 
+  username?: string | null;
   role: string; 
   telegram_id: number | null;
   streak_days?: number;
   exam_dates?: Record<string, string>;
-  weekly_template?: any[]; // <--- ДОБАВИТЬ
+  weekly_template?: any[];
 };
 
-const AuthContext = createContext<{ user: User | null; setUser: (u: User | null) => void }>({ user: null, setUser: () => {} });
+type AuthContextValue = {
+  user: User | null;
+  setUser: (u: User | null) => void;
+  refreshUser: () => Promise<void>;
+  logout: () => Promise<void>;
+};
+
+const AuthContext = createContext<AuthContextValue>({
+  user: null,
+  setUser: () => {},
+  refreshUser: async () => {},
+  logout: async () => {},
+});
+
 export const useAuth = () => useContext(AuthContext);
-const PUBLIC_PATHS = ["/diagnostics"];
+
+const PUBLIC_PATHS = ["/diagnostics", "/share"];
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const isPublic = PUBLIC_PATHS.some((p) => pathname === p || pathname?.startsWith(p + "/"));
-  const [state, setState] = useState<"loading" | "auth" | "app">("loading");
+  const [state, setState] = useState<"loading" | "auth" | "app" | "error">("loading");
   const [user, setUser] = useState<User | null>(null);
 
-  useEffect(() => {
-    if (isPublic) return;
-    (async () => {
-      const refresh = localStorage.getItem("refresh_token");
-      const impToken = typeof window !== "undefined" ? sessionStorage.getItem("impersonation_token") : null;
-      
-      if (!refresh && !impToken) {
+  const refreshUser = useCallback(async () => {
+    try {
+      const res = await apiFetch("/auth/me");
+      if (res.status === 401) {
+        if (getLastRefreshError() === "network") {
+          setState("error");
+          return;
+        }
+        clearTokens();
+        setUser(null);
         setState("auth");
         return;
       }
-      
-      try {
-        if (impToken) {
-          const meRes = await fetch(`${API_URL}/auth/me`, { headers: { Authorization: `Bearer ${impToken}` } });
-          if (meRes.ok) {
-            setUser(await meRes.json());
-            setState("app");
-            return;
-          } else {
-            sessionStorage.removeItem("impersonation_token");
-          }
-        }
-
-        const res = await fetch(`${API_URL}/auth/refresh`, {
-          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ refresh_token: refresh }),
-        });
-        if (!res.ok) throw new Error();
-        const data = await res.json();
-        localStorage.setItem("refresh_token", data.refresh_token);
-        localStorage.setItem("access_token", data.access_token);
-        
-        const meRes = await fetch(`${API_URL}/auth/me`, { headers: { Authorization: `Bearer ${data.access_token}` } });
-        if (meRes.ok) setUser(await meRes.json());
-        
-        setState("app");
-      } catch {
-        localStorage.removeItem("refresh_token");
-        localStorage.removeItem("access_token");
-        setState("auth");
+      if (!res.ok) {
+        // Сервер временно недоступен — не разлогиниваем, даём повторить.
+        setState("error");
+        return;
       }
-    })();
-  }, [isPublic, pathname]);
+      setUser(await res.json());
+      setState("app");
+    } catch {
+      // Сетевая ошибка / холодный старт backend: токены сохраняем.
+      setState("error");
+    }
+  }, []);
+
+  // Проверяем сессию только один раз при старте, а не при каждом переходе.
+  // Раньше refresh-токен ротировался на каждой навигации и параллельные
+  // запросы выкидывали пользователя на экран входа.
+  useEffect(() => {
+    if (isPublic) return;
+
+    const hasSession =
+      !!getRefreshToken() ||
+      (typeof window !== "undefined" && !!localStorage.getItem("access_token")) ||
+      (typeof window !== "undefined" && !!sessionStorage.getItem("impersonation_token"));
+
+    if (!hasSession) {
+      setState("auth");
+      return;
+    }
+
+    refreshUser();
+  }, [isPublic, refreshUser]);
+
+  useEffect(() => {
+    const onUnauthorized = () => {
+      setUser(null);
+      setState("auth");
+    };
+    window.addEventListener("auth:unauthorized", onUnauthorized);
+    return () => window.removeEventListener("auth:unauthorized", onUnauthorized);
+  }, []);
+
+  const logout = useCallback(async () => {
+    await logoutSession();
+    setUser(null);
+    setState("auth");
+  }, []);
 
   if (isPublic) return <>{children}</>;
-  if (state === "loading") return <div className="p-8 text-center">Загрузка...</div>;
-  if (state === "auth") return <AuthScreen onSuccess={() => window.location.reload()} />;
-  return <AuthContext.Provider value={{ user, setUser }}>{children}</AuthContext.Provider>;
+  if (state === "loading") {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-gray-50">
+        <div className="flex flex-col items-center gap-3 text-gray-500">
+          <div className="w-8 h-8 border-2 border-blue-600 border-t-transparent rounded-full animate-spin" />
+          <span className="text-sm">Загрузка...</span>
+        </div>
+      </div>
+    );
+  }
+  if (state === "auth") return <AuthScreen onSuccess={refreshUser} />;
+  if (state === "error") {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-gray-50 p-4">
+        <div className="bg-white border rounded-2xl shadow-sm p-8 max-w-sm text-center">
+          <p className="font-semibold text-gray-800 mb-1">Сервер недоступен</p>
+          <p className="text-sm text-gray-500 mb-4">Не удалось проверить сессию. Возможно, backend просыпается.</p>
+          <button
+            onClick={() => { setState("loading"); refreshUser(); }}
+            className="px-5 py-2.5 bg-blue-600 text-white rounded-xl text-sm font-medium"
+          >
+            Повторить
+          </button>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <AuthContext.Provider value={{ user, setUser, refreshUser, logout }}>
+      {children}
+    </AuthContext.Provider>
+  );
 }
