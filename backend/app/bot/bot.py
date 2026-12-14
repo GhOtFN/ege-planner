@@ -91,7 +91,8 @@ async def cmd_start(message: Message):
         user = res.scalar_one_or_none()
         
         if user:
-            await message.answer(f"👋 Привет, {user.email}!\nВыбери действие:", reply_markup=main_menu())
+            name = user.username or user.email or "друг"
+            await message.answer(f"👋 Привет, {name}!\nВыбери действие:", reply_markup=main_menu())
             return
             
         # Если не привязан - генерируем код
