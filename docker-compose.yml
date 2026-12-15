@@ -13,6 +13,7 @@ services:
     ports: ["8000:8000"]
     env_file: ./backend/.env
     depends_on: [db]
+    volumes: ["uploads:/app/uploads"]
 
   frontend:
     build: ./frontend
@@ -22,3 +23,4 @@ services:
 
 volumes:
   pgdata:
+  uploads:
