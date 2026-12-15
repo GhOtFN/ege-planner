@@ -124,3 +124,7 @@ class AdminPushReq(BaseModel):
 
 class AdminTelegramReq(BaseModel):
     text: str
+
+class AdminUserUpdate(BaseModel):
+    username: str | None = None
+    password: str | None = None
