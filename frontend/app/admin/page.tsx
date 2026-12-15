@@ -2,13 +2,13 @@
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "../providers/AuthProvider";
-import { Shield, LogIn, ShieldAlert, ShieldCheck, Users, Activity, MessageCircle, Send, Bell, X, Globe2, MonitorSmartphone } from "lucide-react";
+import { Shield, LogIn, ShieldAlert, ShieldCheck, Users, Activity, MessageCircle, MessagesSquare, Send, Bell, X, Globe2, MonitorSmartphone, KeyRound, Pencil } from "lucide-react";
 import { apiFetch } from "../lib/api";
 
 export default function AdminPage() {
   const { user } = useAuth();
   const router = useRouter();
-  const [tab, setTab] = useState<"users" | "logs" | "requests" | "chat">("users");
+  const [tab, setTab] = useState<"users" | "logs" | "requests" | "chat" | "platformChats">("users");
   const [users, setUsers] = useState<any[]>([]);
   const [logs, setLogs] = useState<any[]>([]);
   const [requestLogs, setRequestLogs] = useState<any[]>([]);
@@ -26,6 +26,18 @@ export default function AdminPage() {
   const [pushBody, setPushBody] = useState("");
   const [tgText, setTgText] = useState("");
   const [sending, setSending] = useState(false);
+
+  // Чаты платформы
+  const [platformChats, setPlatformChats] = useState<any[]>([]);
+  const [selectedPlatformChat, setSelectedPlatformChat] = useState<any>(null);
+  const [platformMessages, setPlatformMessages] = useState<any[]>([]);
+  const [platformKey, setPlatformKey] = useState("");
+
+  // Редактирование пользователя главным админом
+  const [userEdit, setUserEdit] = useState<{ id: string; username: string } | null>(null);
+  const [editUsername, setEditUsername] = useState("");
+  const [editPassword, setEditPassword] = useState("");
+  const [editLoading, setEditLoading] = useState(false);
 
   const [toast, setToast] = useState<{ msg: string; type: "success" | "error" } | null>(null);
 
@@ -52,6 +64,49 @@ export default function AdminPage() {
   const fetchRequestLogs = async () => {
     const res = await apiFetch("/admin/request-logs");
     if (res.ok) setRequestLogs(await res.json());
+  };
+
+  const fetchPlatformChats = async () => {
+    const res = await apiFetch("/admin/chats");
+    if (res.ok) setPlatformChats(await res.json());
+  };
+
+  const openPlatformChat = async (chat: any) => {
+    setSelectedPlatformChat(chat);
+    const res = await apiFetch(`/admin/chats/${chat.id}/messages`);
+    if (res.ok) {
+      const data = await res.json();
+      setPlatformMessages(data.messages || []);
+      setPlatformKey(data.encryption_key || "");
+    }
+  };
+
+  const saveUserEdit = async () => {
+    if (!userEdit) return;
+    setEditLoading(true);
+    const body: any = {};
+    if (editUsername.trim() && editUsername.trim() !== userEdit.username) body.username = editUsername.trim();
+    if (editPassword) body.password = editPassword;
+    if (!body.username && !body.password) {
+      showToast("Нет изменений", "error");
+      setEditLoading(false);
+      return;
+    }
+    const res = await apiFetch(`/admin/users/${userEdit.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (res.ok) {
+      showToast("Данные пользователя обновлены");
+      setUserEdit(null);
+      setEditPassword("");
+      fetchData();
+    } else {
+      const data = await res.json().catch(() => ({}));
+      showToast(data.detail || "Ошибка обновления", "error");
+    }
+    setEditLoading(false);
   };
 
   useEffect(() => { fetchData(); }, []);
@@ -153,6 +208,23 @@ export default function AdminPage() {
         </div>
       )}
 
+      {userEdit && (
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-[100] p-4">
+          <div className="bg-white p-6 rounded-xl w-full max-w-sm shadow-xl">
+            <h3 className="text-lg font-bold mb-1">Изменить пользователя</h3>
+            <p className="text-xs text-gray-500 mb-4">Главный администратор может изменить логин и пароль без входа в аккаунт.</p>
+            <label className="text-xs font-semibold text-gray-500 uppercase">Логин</label>
+            <input value={editUsername} onChange={e => setEditUsername(e.target.value)} className="w-full border p-2 rounded-lg mb-3 mt-1" placeholder="Новый логин" autoFocus />
+            <label className="text-xs font-semibold text-gray-500 uppercase">Новый пароль</label>
+            <input type="password" value={editPassword} onChange={e => setEditPassword(e.target.value)} className="w-full border p-2 rounded-lg mb-4 mt-1" placeholder="Оставьте пустым, чтобы не менять" />
+            <div className="flex justify-end gap-2">
+              <button onClick={() => { setUserEdit(null); setEditPassword(""); }} className="px-4 py-2 border rounded-lg hover:bg-gray-50">Отмена</button>
+              <button onClick={saveUserEdit} disabled={editLoading} className="px-4 py-2 bg-blue-600 text-white rounded-lg disabled:opacity-50">Сохранить</button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="flex justify-between items-center mb-6">
         <h1 className="text-2xl font-bold flex items-center gap-2"><Shield /> Админ-панель</h1>
         <button onClick={() => window.location.href = "/"} className="text-blue-600 hover:underline">← На главную</button>
@@ -171,6 +243,12 @@ export default function AdminPage() {
           className={`pb-2 px-2 flex items-center gap-2 font-medium ${tab === "requests" ? "border-b-2 border-blue-600 text-blue-600" : "text-gray-500"}`}
         >
           <Globe2 size={18} /> HTTP-запросы
+        </button>
+        <button
+          onClick={() => { setTab("platformChats"); fetchPlatformChats(); }}
+          className={`pb-2 px-2 flex items-center gap-2 font-medium ${tab === "platformChats" ? "border-b-2 border-blue-600 text-blue-600" : "text-gray-500"}`}
+        >
+          <MessagesSquare size={18} /> Чаты платформы
         </button>
         {chatUser && (
           <button onClick={() => setTab("chat")} className={`pb-2 px-2 flex items-center gap-2 font-medium ${tab === "chat" ? "border-b-2 border-blue-600 text-blue-600" : "text-gray-500"}`}>
@@ -205,6 +283,14 @@ export default function AdminPage() {
                     <button onClick={() => loadChat(u)} className="flex items-center gap-1 text-sm bg-purple-50 px-3 py-1 rounded hover:bg-purple-100 text-purple-700">
                       <MessageCircle size={14} /> Чат
                     </button>
+                    {user?.role === "superadmin" && (
+                      <button
+                        onClick={() => { setUserEdit({ id: u.id, username: u.username || "" }); setEditUsername(u.username || ""); setEditPassword(""); }}
+                        className="flex items-center gap-1 text-sm bg-amber-50 px-3 py-1 rounded hover:bg-amber-100 text-amber-700"
+                      >
+                        <Pencil size={14} /> Изменить
+                      </button>
+                    )}
                     {u.id !== user?.id && (
                       <button onClick={() => setActionModal({ type: "impersonate", userId: u.id, email: u.username || u.email })} className="flex items-center gap-1 text-sm bg-gray-100 px-3 py-1 rounded hover:bg-gray-200 text-gray-700">
                         <LogIn size={14} /> Войти
@@ -319,6 +405,69 @@ export default function AdminPage() {
               ))}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {tab === "platformChats" && (
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="bg-white rounded-xl shadow overflow-hidden md:col-span-1">
+            <div className="p-4 border-b font-bold flex items-center gap-2"><MessagesSquare size={18} /> Все чаты</div>
+            <div className="max-h-[600px] overflow-y-auto">
+              {platformChats.length === 0 && <div className="p-6 text-center text-sm text-gray-400">Чатов пока нет</div>}
+              {platformChats.map((chat) => (
+                <button
+                  key={chat.id}
+                  onClick={() => openPlatformChat(chat)}
+                  className={`w-full text-left p-3 border-b last:border-0 hover:bg-gray-50 ${selectedPlatformChat?.id === chat.id ? "bg-blue-50" : ""}`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-sm text-gray-800 truncate">{chat.title}</span>
+                    <span className="text-[10px] text-gray-400 shrink-0">{chat.message_count} сообщ.</span>
+                  </div>
+                  <div className="text-[11px] text-gray-400 truncate mt-0.5">
+                    {chat.members?.map((m: any) => m.username || m.email).filter(Boolean).join(", ")}
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="bg-white rounded-xl shadow p-4 md:col-span-2">
+            {selectedPlatformChat ? (
+              <>
+                <div className="flex items-center justify-between mb-2 gap-2">
+                  <h3 className="font-bold text-gray-800">{selectedPlatformChat.title}</h3>
+                  <span className="text-xs text-gray-400">{selectedPlatformChat.type === "group" ? "группа" : "личный"}</span>
+                </div>
+                <div className="mb-3 rounded-xl bg-amber-50 border border-amber-200 p-2 text-xs text-amber-800 flex items-start gap-2">
+                  <KeyRound size={14} className="mt-0.5 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="font-semibold">Ключ шифрования чата</div>
+                    <div className="font-mono break-all">{platformKey || "—"}</div>
+                  </div>
+                </div>
+                <div className="max-h-[480px] overflow-y-auto space-y-2 pr-1">
+                  {platformMessages.length === 0 && <div className="text-sm text-gray-400 text-center py-8">Сообщений нет</div>}
+                  {platformMessages.map((message) => (
+                    <div key={message.id} className="border rounded-xl p-3">
+                      <div className="text-xs text-gray-500 flex items-center justify-between gap-2">
+                        <span className="font-medium text-gray-700">{message.sender?.username || message.sender?.email || message.sender?.id}</span>
+                        <span>{message.created_at ? new Date(message.created_at).toLocaleString("ru-RU") : ""}</span>
+                      </div>
+                      {message.content && <div className="text-sm text-gray-800 whitespace-pre-wrap mt-1">{message.content}</div>}
+                      {message.attachments?.map((att: any) => (
+                        <a key={att.id} href={`${process.env.NEXT_PUBLIC_API_URL || ""}${att.url}`} target="_blank" rel="noreferrer" className="text-xs text-blue-600 underline block mt-1">
+                          📎 {att.name}
+                        </a>
+                      ))}
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <div className="text-sm text-gray-400 text-center py-16">Выберите чат слева, чтобы увидеть сообщения и ключ</div>
+            )}
+          </div>
         </div>
       )}
 
