@@ -161,6 +161,9 @@ export default function ChatPage() {
   const settingsReadyRef = useRef(false);
   const settingsSaveRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastTypingSentRef = useRef(0);
+  const handlerRef = useRef<(event: MessageEvent) => void>(() => {});
+  const lastPongRef = useRef(0);
+  const retryCountRef = useRef(0);
 
   const showToast = (text: string, type: "success" | "error" = "success") => {
     setToast({ text, type });
@@ -265,6 +268,7 @@ export default function ChatPage() {
     } catch {
       return;
     }
+    lastPongRef.current = Date.now();
     if (payload.type === "new_message" && payload.message) {
       const message: Message = payload.message;
       const isActive = message.conversation_id === activeIdRef.current;
@@ -297,47 +301,126 @@ export default function ChatPage() {
     }
   }, [scrollToBottom, updateConversationFromMessage, user?.id]);
 
+  useEffect(() => {
+    handlerRef.current = handleSocketMessage;
+  }, [handleSocketMessage]);
+
+  // Стабильное подключение: обработчик читается через ref, поэтому сокет
+  // не пересоздаётся при каждом изменении состояния страницы.
   const connectSocket = useCallback(async (forceRefresh = false) => {
     if (disposedRef.current) return;
     if (forceRefresh) await refreshAccessToken();
     const token = getAccessToken();
     if (!token) return;
-    if (wsRef.current && wsRef.current.readyState <= WebSocket.OPEN) return;
+    const current = wsRef.current;
+    if (current && current.readyState <= WebSocket.OPEN) return;
 
-    const base = (API_URL || (typeof window !== "undefined" ? window.location.origin : "")).replace(/^http/, "ws");
-    const socket = new WebSocket(`${base}/chat/ws?token=${encodeURIComponent(token)}`);
+    let socket: WebSocket;
+    try {
+      const target = new URL(
+        `${(API_URL || window.location.origin).replace(/\/$/, "")}/chat/ws?token=${encodeURIComponent(token)}`,
+        window.location.href,
+      );
+      target.protocol = target.protocol === "https:" ? "wss:" : "ws:";
+      socket = new WebSocket(target.toString());
+    } catch {
+      reconnectRef.current = setTimeout(() => connectSocket(), 3000);
+      return;
+    }
     wsRef.current = socket;
+    lastPongRef.current = Date.now();
 
-    socket.onmessage = handleSocketMessage;
+    socket.onopen = () => {
+      retryCountRef.current = 0;
+      lastPongRef.current = Date.now();
+    };
+    socket.onmessage = (event) => handlerRef.current(event);
     socket.onclose = (event) => {
-      wsRef.current = null;
-      if (disposedRef.current) return;
-      const delay = event.code === 1008 ? 1200 : 2500;
-      reconnectRef.current = setTimeout(() => connectSocket(event.code === 1008), delay);
+      // Не затираем ссылку на более новое соединение.
+      if (wsRef.current === socket) wsRef.current = null;
+      if (disposedRef.current || wsRef.current !== null) return;
+      retryCountRef.current += 1;
+      const backoff = event.code === 1008
+        ? 1200
+        : Math.min(10000, 1500 * retryCountRef.current);
+      reconnectRef.current = setTimeout(() => connectSocket(event.code === 1008), backoff);
     };
     socket.onerror = () => {
       try { socket.close(); } catch {}
     };
-  }, [handleSocketMessage]);
+  }, []);
 
   useEffect(() => {
     disposedRef.current = false;
     connectSocket();
+
     const ping = setInterval(() => {
       const socket = wsRef.current;
-      if (socket && socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({ type: "ping" }));
+      if (!socket || socket.readyState !== WebSocket.OPEN) return;
+      // Если сервер давно не отвечал — соединение «залипло», пересоздаём его.
+      if (Date.now() - lastPongRef.current > 60000) {
+        try { socket.close(); } catch {}
+        return;
       }
-    }, 25000);
+      socket.send(JSON.stringify({ type: "ping" }));
+    }, 20000);
+
+    // Мобильные браузеры засыпают в фоне и теряют сокет — переподключаемся при возврате.
+    const resume = () => {
+      if (document.visibilityState === "hidden") return;
+      const socket = wsRef.current;
+      if (!socket || socket.readyState > WebSocket.OPEN) {
+        if (reconnectRef.current) clearTimeout(reconnectRef.current);
+        connectSocket();
+      }
+    };
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("online", resume);
+    window.addEventListener("focus", resume);
+
     return () => {
       disposedRef.current = true;
       clearInterval(ping);
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("online", resume);
+      window.removeEventListener("focus", resume);
       if (reconnectRef.current) clearTimeout(reconnectRef.current);
       if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
       wsRef.current?.close();
       wsRef.current = null;
     };
   }, [connectSocket]);
+
+  // Резервная синхронизация: если WebSocket недоступен (прокси, спящий ноутбук,
+  // мобильный браузер), подтягиваем сообщения коротким опросом.
+  useEffect(() => {
+    let ticks = 0;
+    const sync = async () => {
+      if (document.visibilityState === "hidden") return;
+      ticks += 1;
+      const socketOpen = wsRef.current?.readyState === WebSocket.OPEN;
+      // При живом сокете — редкая сверка (раз в ~24 секунды), без него — каждые 4 секунды.
+      if (socketOpen && ticks % 6 !== 0) return;
+
+      await loadConversations();
+      const id = activeIdRef.current;
+      if (!id) return;
+      const res = await apiFetch(`/chat/conversations/${id}/messages?limit=100`);
+      if (!res.ok) return;
+      const data: Message[] = await res.json();
+      setMessages((prev) => {
+        const byId = new Map(prev.map((m) => [m.id, m]));
+        for (const message of data) byId.set(message.id, message);
+        return Array.from(byId.values()).sort((a, b) => {
+          const at = a.created_at ? Date.parse(a.created_at) : 0;
+          const bt = b.created_at ? Date.parse(b.created_at) : 0;
+          return at - bt;
+        });
+      });
+    };
+    const interval = setInterval(sync, 4000);
+    return () => clearInterval(interval);
+  }, [loadConversations]);
 
   useEffect(() => {
     scrollToBottom();
