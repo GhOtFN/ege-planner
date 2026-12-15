@@ -99,6 +99,8 @@ class Task(Base):
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     recurrence_rule: Mapped[str | None] = mapped_column(String, nullable=True)
     is_deadline: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Когда отправлено уведомление «занятие закончилось» — защита от повторной отправки.
+    end_notified_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
     
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=func.now())
 
