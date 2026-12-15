@@ -58,6 +58,8 @@ MIGRATIONS = [
     "CREATE INDEX IF NOT EXISTS ix_activity_created_at ON activity_events (created_at)",
     "CREATE INDEX IF NOT EXISTS ix_request_logs_created_at ON request_logs (created_at)",
     "CREATE INDEX IF NOT EXISTS ix_request_logs_user_created ON request_logs (user_id, created_at)",
+    # Защита от повторного уведомления «занятие закончилось».
+    "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS end_notified_at TIMESTAMP WITH TIME ZONE",
 ]
 
 
@@ -149,7 +151,8 @@ async def lifespan(app: FastAPI):
             print("--> [STARTUP ERROR] Superadmin creation failed:", str(e))
 
     print("--> [STARTUP] Starting scheduler...")
-    scheduler.start()
+    if not scheduler.running:
+        scheduler.start()
 
     if bot:
         print("--> [STARTUP] Starting bot polling...")
@@ -158,7 +161,8 @@ async def lifespan(app: FastAPI):
     print("--> [STARTUP] Application startup complete! Ready to accept requests.")
     yield
     print("--> [SHUTDOWN] Stopping application...")
-    scheduler.shutdown()
+    if scheduler.running:
+        scheduler.shutdown(wait=False)
     if bot:
         await bot.session.close()
 
