@@ -3,11 +3,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { ArrowLeft, Check, Copy, Eraser, Loader2, Pencil, Save, Trash2, Undo2, Users } from "lucide-react";
-import { apiFetch } from "../../lib/api";
+import { ArrowLeft, Check, Copy, Eraser, Loader2, Pencil, Save, Trash2, Undo2, Users, ZoomIn, ZoomOut } from "lucide-react";
+import { API_URL, apiFetch, getAccessToken } from "../../lib/api";
 
 type Point = { x: number; y: number };
-type Stroke = { color: string; size: number; points: Point[] };
+type Stroke = { id?: string; color: string; size: number; points: Point[] };
 type Board = {
   id: string;
   title: string;
@@ -37,13 +37,21 @@ export default function BoardPage() {
   const [canUndo, setCanUndo] = useState(false);
   const [token, setToken] = useState<string | null>(null);
   const [tokenReady, setTokenReady] = useState(false);
+  const [zoom, setZoom] = useState(1);
   const [toast, setToast] = useState("");
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const strokesRef = useRef<Stroke[]>([]);
+  const liveStrokesRef = useRef<Map<string, Stroke>>(new Map());
   const currentRef = useRef<Stroke | null>(null);
   const drawingRef = useRef(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const reconnectRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const disposedRef = useRef(false);
+  const lastLiveSendRef = useRef(0);
+  const handlerRef = useRef<(event: MessageEvent) => void>(() => {});
+  const lastPongRef = useRef(0);
   const colorRef = useRef(color);
   const sizeRef = useRef(size);
   const eraserRef = useRef(eraser);
@@ -92,6 +100,7 @@ export default function BoardPage() {
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     for (const stroke of strokesRef.current) drawStroke(ctx, stroke);
+    for (const stroke of liveStrokesRef.current.values()) drawStroke(ctx, stroke);
   }, [drawStroke]);
 
   const saveBoard = useCallback(async () => {
@@ -116,6 +125,174 @@ export default function BoardPage() {
     saveTimerRef.current = setTimeout(() => saveBoard(), 700);
   }, [saveBoard]);
 
+  const sendSocket = useCallback((payload: Record<string, unknown>) => {
+    const socket = wsRef.current;
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify(payload));
+    }
+  }, []);
+
+  const handleSocketMessage = useCallback((event: MessageEvent) => {
+    let payload: any;
+    try {
+      payload = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+
+    lastPongRef.current = Date.now();
+
+    if (payload.type === "snapshot" && Array.isArray(payload.strokes)) {
+      // Снимок с сервера — источник истины. Локальные штрихи, которых ещё нет
+      // в снимке (например, нарисованные без связи), сохраняем.
+      if (drawingRef.current) return;
+      const remote = payload.strokes as Stroke[];
+      const remoteIds = new Set(remote.map((stroke) => stroke.id).filter(Boolean));
+      const localOnly = strokesRef.current.filter((stroke) => !stroke.id || !remoteIds.has(stroke.id));
+      strokesRef.current = [...remote, ...localOnly];
+      setCanUndo(strokesRef.current.length > 0);
+      redraw();
+      return;
+    }
+
+    if (payload.type === "stroke_live" && payload.stroke) {
+      const stroke = payload.stroke as Stroke;
+      const key = stroke.id || `${payload.sender || "remote"}:${stroke.points?.[0]?.x ?? 0}:${stroke.points?.[0]?.y ?? 0}`;
+      liveStrokesRef.current.set(key, { ...stroke, id: key });
+      redraw();
+      return;
+    }
+
+    if (payload.type === "stroke" && payload.stroke) {
+      const stroke = payload.stroke as Stroke;
+      if (stroke.id) liveStrokesRef.current.delete(stroke.id);
+      if (!stroke.id || !strokesRef.current.some((item) => item.id === stroke.id)) {
+        strokesRef.current.push(stroke);
+      }
+      setCanUndo(true);
+      redraw();
+      return;
+    }
+
+    if (payload.type === "undo") {
+      strokesRef.current.pop();
+      setCanUndo(strokesRef.current.length > 0);
+      redraw();
+      return;
+    }
+
+    if (payload.type === "clear") {
+      strokesRef.current = [];
+      liveStrokesRef.current.clear();
+      setCanUndo(false);
+      redraw();
+    }
+  }, [redraw]);
+
+  useEffect(() => {
+    handlerRef.current = handleSocketMessage;
+  }, [handleSocketMessage]);
+
+  const connectSocket = useCallback(() => {
+    if (!boardId || disposedRef.current) return;
+    const accessToken = getAccessToken();
+    if (!accessToken) return;
+    const current = wsRef.current;
+    if (current && current.readyState <= WebSocket.OPEN) return;
+
+    const share = board?.share_token ? `&share=${encodeURIComponent(board.share_token)}` : "";
+    let socket: WebSocket;
+    try {
+      const target = new URL(
+        `${(API_URL || window.location.origin).replace(/\/$/, "")}/boards/ws/${boardId}?token=${encodeURIComponent(accessToken)}${share}`,
+        window.location.href,
+      );
+      target.protocol = target.protocol === "https:" ? "wss:" : "ws:";
+      socket = new WebSocket(target.toString());
+    } catch {
+      reconnectRef.current = setTimeout(() => connectSocket(), 3000);
+      return;
+    }
+    wsRef.current = socket;
+    lastPongRef.current = Date.now();
+    socket.onopen = () => {
+      lastPongRef.current = Date.now();
+    };
+    socket.onmessage = (event) => handlerRef.current(event);
+    socket.onclose = (event) => {
+      if (wsRef.current === socket) wsRef.current = null;
+      if (disposedRef.current || wsRef.current !== null) return;
+      const delay = event.code === 1008 ? 1500 : 2200;
+      reconnectRef.current = setTimeout(() => connectSocket(), delay);
+    };
+    socket.onerror = () => {
+      try { socket.close(); } catch {}
+    };
+  }, [boardId, board?.share_token]);
+
+  useEffect(() => {
+    if (!board) return;
+    disposedRef.current = false;
+    connectSocket();
+    const ping = setInterval(() => {
+      const socket = wsRef.current;
+      if (!socket || socket.readyState !== WebSocket.OPEN) return;
+      if (Date.now() - lastPongRef.current > 60000) {
+        try { socket.close(); } catch {}
+        return;
+      }
+      socket.send(JSON.stringify({ type: "ping" }));
+    }, 20000);
+
+    const resume = () => {
+      if (document.visibilityState === "hidden") return;
+      const socket = wsRef.current;
+      if (!socket || socket.readyState > WebSocket.OPEN) {
+        if (reconnectRef.current) clearTimeout(reconnectRef.current);
+        connectSocket();
+      }
+    };
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("online", resume);
+    window.addEventListener("focus", resume);
+
+    return () => {
+      disposedRef.current = true;
+      clearInterval(ping);
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("online", resume);
+      window.removeEventListener("focus", resume);
+      if (reconnectRef.current) clearTimeout(reconnectRef.current);
+      wsRef.current?.close();
+      wsRef.current = null;
+    };
+  }, [board?.id, board?.share_token, connectSocket]);
+
+  // Если WebSocket недоступен, доска подтягивает изменения опросом.
+  useEffect(() => {
+    if (!boardId) return;
+    const sync = async () => {
+      if (document.visibilityState === "hidden" || drawingRef.current) return;
+      if (wsRef.current?.readyState === WebSocket.OPEN) return;
+      const res = await apiFetch(`/boards/${boardId}`);
+      if (!res.ok) return;
+      const data: Board = await res.json();
+      const remote = data.data?.strokes || [];
+      const remoteIds = new Set(remote.map((stroke) => stroke.id).filter(Boolean));
+      const localOnly = strokesRef.current.filter((stroke) => !stroke.id || !remoteIds.has(stroke.id));
+      const merged = [...remote, ...localOnly];
+      const same = merged.length === strokesRef.current.length
+        && merged.every((stroke, index) => stroke.id === strokesRef.current[index]?.id);
+      if (!same) {
+        strokesRef.current = merged;
+        setCanUndo(merged.length > 0);
+        redraw();
+      }
+    };
+    const interval = setInterval(sync, 3000);
+    return () => clearInterval(interval);
+  }, [boardId, redraw]);
+
   const loadBoard = useCallback(async () => {
     if (!boardId || !tokenReady) return;
     setLoading(true);
@@ -126,6 +303,7 @@ export default function BoardPage() {
       setError("");
       setBoard(data);
       strokesRef.current = data.data?.strokes || [];
+      liveStrokesRef.current.clear();
       setCanUndo(strokesRef.current.length > 0);
       setTimeout(redraw, 50);
     } else {
@@ -160,13 +338,18 @@ export default function BoardPage() {
     canvas.setPointerCapture(event.pointerId);
     drawingRef.current = true;
     const point = pointFromEvent(event);
+    const id = typeof crypto !== "undefined" && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     currentRef.current = {
+      id,
       color: eraserRef.current ? "#ffffff" : colorRef.current,
       size: eraserRef.current ? Math.max(10, sizeRef.current * 4) : sizeRef.current,
       points: [point],
     };
     const ctx = canvas.getContext("2d");
     if (ctx) drawStroke(ctx, currentRef.current);
+    sendSocket({ type: "stroke_live", stroke: currentRef.current });
   };
 
   const onPointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
@@ -187,15 +370,23 @@ export default function BoardPage() {
     ctx.moveTo(previous.x, previous.y);
     ctx.lineTo(point.x, point.y);
     ctx.stroke();
+
+    const now = Date.now();
+    if (now - lastLiveSendRef.current >= 50) {
+      lastLiveSendRef.current = now;
+      sendSocket({ type: "stroke_live", stroke });
+    }
   };
 
   const finishStroke = () => {
     if (!drawingRef.current) return;
     drawingRef.current = false;
     if (currentRef.current) {
-      strokesRef.current.push(currentRef.current);
+      const stroke = currentRef.current;
+      strokesRef.current.push(stroke);
       currentRef.current = null;
       setCanUndo(true);
+      sendSocket({ type: "stroke", stroke });
       scheduleSave();
     }
   };
@@ -205,6 +396,7 @@ export default function BoardPage() {
     strokesRef.current.pop();
     setCanUndo(strokesRef.current.length > 0);
     redraw();
+    sendSocket({ type: "undo" });
     scheduleSave();
   };
 
@@ -212,8 +404,10 @@ export default function BoardPage() {
     if (!strokesRef.current.length) return;
     if (!confirm("Очистить доску?")) return;
     strokesRef.current = [];
+    liveStrokesRef.current.clear();
     setCanUndo(false);
     redraw();
+    sendSocket({ type: "clear" });
     scheduleSave();
   };
 
@@ -269,6 +463,31 @@ export default function BoardPage() {
             </div>
           </div>
           <div className="ml-auto flex items-center gap-2">
+            <div className="flex items-center gap-1 bg-white border rounded-xl px-1 py-1" title="Масштаб доски">
+              <button
+                onClick={() => setZoom((value) => Math.max(0.5, Math.round((value - 0.25) * 100) / 100))}
+                disabled={zoom <= 0.5}
+                className="p-1.5 rounded-lg hover:bg-gray-100 text-gray-600 disabled:opacity-30"
+                title="Уменьшить"
+              >
+                <ZoomOut size={16} />
+              </button>
+              <button
+                onClick={() => setZoom(1)}
+                className="px-1 text-xs font-medium text-gray-700 min-w-[44px]"
+                title="Сбросить масштаб"
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+              <button
+                onClick={() => setZoom((value) => Math.min(3, Math.round((value + 0.25) * 100) / 100))}
+                disabled={zoom >= 3}
+                className="p-1.5 rounded-lg hover:bg-gray-100 text-gray-600 disabled:opacity-30"
+                title="Увеличить"
+              >
+                <ZoomIn size={16} />
+              </button>
+            </div>
             <button onClick={copyShareLink} className="flex items-center gap-1.5 bg-white border px-3 py-2 rounded-xl text-sm text-gray-700 hover:bg-gray-50">
               <Copy size={15} /> Ссылка
             </button>
@@ -333,18 +552,20 @@ export default function BoardPage() {
             </div>
           </div>
 
-          <div className="w-full overflow-hidden rounded-xl border bg-white">
-            <canvas
-              ref={canvasRef}
-              width={1600}
-              height={900}
-              className="w-full h-auto touch-none cursor-crosshair block"
-              onPointerDown={onPointerDown}
-              onPointerMove={onPointerMove}
-              onPointerUp={finishStroke}
-              onPointerCancel={finishStroke}
-              onPointerLeave={finishStroke}
-            />
+          <div className="w-full overflow-auto rounded-xl border bg-white">
+            <div className="mx-auto" style={{ width: `${Math.round(zoom * 100)}%` }}>
+              <canvas
+                ref={canvasRef}
+                width={1600}
+                height={900}
+                className="w-full h-auto touch-none cursor-crosshair block"
+                onPointerDown={onPointerDown}
+                onPointerMove={onPointerMove}
+                onPointerUp={finishStroke}
+                onPointerCancel={finishStroke}
+                onPointerLeave={finishStroke}
+              />
+            </div>
           </div>
         </div>
       </div>
