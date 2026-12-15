@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import select, func
+from sqlalchemy import select, func, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from uuid import UUID
 from datetime import datetime, timezone, timedelta, date
@@ -11,6 +11,31 @@ from app.auth.deps import get_current_user, forbid_impersonation
 from app.activity.utils import log_action
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
+
+
+def _normalize_offsets(values) -> list[int]:
+    """Убирает дубликаты и некорректные значения из списка напоминаний."""
+    result: list[int] = []
+    for value in values or []:
+        try:
+            offset = int(value)
+        except (TypeError, ValueError):
+            continue
+        if offset > 0 and offset not in result:
+            result.append(offset)
+    return sorted(result, reverse=True)
+
+
+async def _reminder_offsets_map(db: AsyncSession, task_ids: list[UUID]) -> dict:
+    if not task_ids:
+        return {}
+    res = await db.execute(
+        select(Reminder.task_id, Reminder.offset_min).where(Reminder.task_id.in_(task_ids))
+    )
+    mapping: dict = {}
+    for task_id, offset in res.all():
+        mapping.setdefault(task_id, set()).add(offset)
+    return {task_id: sorted(offsets, reverse=True) for task_id, offsets in mapping.items()}
 
 # ==========================================
 # 1. УПРАВЛЕНИЕ ЗАДАЧАМИ
@@ -37,9 +62,10 @@ async def create_task(
     db.add(task)
     await db.flush()
 
-    # Создаем несколько напоминаний (если это не дедлайн)
+    # Создаем несколько напоминаний (если это не дедлайн).
+    # Дубликаты интервалов отсекаем, чтобы не было задвоенных уведомлений.
     if not data.is_deadline:
-        offsets = data.reminder_offsets if data.reminder_offsets else [current.notification_offset]
+        offsets = _normalize_offsets(data.reminder_offsets) or _normalize_offsets([current.notification_offset]) or [30]
         for off in offsets:
             reminder = Reminder(task_id=task.id, offset_min=off, channel="telegram")
             db.add(reminder)
@@ -48,7 +74,7 @@ async def create_task(
     await db.commit()
     return {"id": str(task.id)}
 
-def _serialize_task(t: Task) -> dict:
+def _serialize_task(t: Task, reminder_offsets: list[int] | None = None) -> dict:
     return {
         "id": str(t.id), 
         "title": t.title, 
@@ -58,7 +84,8 @@ def _serialize_task(t: Task) -> dict:
         "subject_id": str(t.subject_id) if t.subject_id else None,
         "notes": t.notes,
         "is_deadline": t.is_deadline,
-        "recurrence_rule": t.recurrence_rule
+        "recurrence_rule": t.recurrence_rule,
+        "reminder_offsets": reminder_offsets or [],
     }
 
 def _serialize_subject(s: Subject) -> dict:
@@ -82,7 +109,8 @@ async def list_tasks(
     db: AsyncSession = Depends(get_db),
 ):
     tasks = await _tasks_query(current.id, db, from_date, to_date)
-    return [_serialize_task(t) for t in tasks]
+    reminder_map = await _reminder_offsets_map(db, [t.id for t in tasks])
+    return [_serialize_task(t, reminder_map.get(t.id)) for t in tasks]
 
 @router.get("/calendar")
 async def calendar_bootstrap(
@@ -93,9 +121,10 @@ async def calendar_bootstrap(
 ):
     """Один запрос вместо двух: задачи за нужную неделю + предметы."""
     tasks = await _tasks_query(current.id, db, from_date, to_date)
+    reminder_map = await _reminder_offsets_map(db, [t.id for t in tasks])
     subjects_res = await db.execute(select(Subject).where(Subject.user_id == current.id).order_by(Subject.name))
     return {
-        "tasks": [_serialize_task(t) for t in tasks],
+        "tasks": [_serialize_task(t, reminder_map.get(t.id)) for t in tasks],
         "subjects": [_serialize_subject(s) for s in subjects_res.scalars().all()],
     }
 
@@ -120,6 +149,29 @@ async def update_task(
     if data.subject_id is not None: task.subject_id = data.subject_id
     if data.status is not None: task.status = data.status
     if data.notes is not None: task.notes = data.notes
+    if data.is_deadline is not None: task.is_deadline = data.is_deadline
+
+    # === НАПОМИНАНИЯ ===
+    # При редактировании задачи сохраняем выбранные интервалы, а не сбрасываем их.
+    offset_source = None
+    if data.reminder_offsets is not None:
+        offset_source = data.reminder_offsets
+    elif data.start_at is not None:
+        # Время перенесли — старые напоминания должны сработать заново.
+        existing_res = await db.execute(select(Reminder).where(Reminder.task_id == task.id))
+        existing = existing_res.scalars().all()
+        for rem in existing:
+            rem.sent_at = None
+        offset_source = [rem.offset_min for rem in existing] if existing else None
+
+    if task.is_deadline:
+        await db.execute(delete(Reminder).where(Reminder.task_id == task.id))
+    elif data.reminder_offsets is not None or (data.start_at is not None and offset_source is not None):
+        offsets = _normalize_offsets(offset_source) or _normalize_offsets([current.notification_offset]) or [30]
+        if data.reminder_offsets is not None:
+            await db.execute(delete(Reminder).where(Reminder.task_id == task.id))
+            for off in offsets:
+                db.add(Reminder(task_id=task.id, offset_min=off, channel="telegram"))
     
     # === ЛОГИКА СТРИКА (Огонька) ===
     if data.status == "done" and old_status != "done":
