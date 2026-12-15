@@ -3,7 +3,7 @@ import { useState, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { format, startOfWeek, addDays, isSameDay } from "date-fns";
 import { ru } from "date-fns/locale";
-import { Plus, Settings, Trash2, CheckCircle2, Circle, BarChart2, StickyNote, AlertCircle, Target, MessageCircle } from "lucide-react";
+import { Plus, Settings, Trash2, CheckCircle2, Circle, BarChart2, StickyNote, AlertCircle, Target, MessageCircle, LayoutGrid } from "lucide-react";
 import Link from "next/link";
 import { useAuth } from "../providers/AuthProvider";
 import { AdminShield } from "./AdminShield";
@@ -332,6 +332,9 @@ export function Calendar() {
           <AdminShield role={user?.role} />
           <Link href="/chat" className="p-2.5 bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm transition-colors" title="Чат">
             <MessageCircle size={20} />
+          </Link>
+          <Link href="/boards" className="p-2.5 bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm transition-colors" title="Доски">
+            <LayoutGrid size={20} />
           </Link>
           <Link href="/exams" className="p-2.5 bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm transition-colors" title="Трекер пробников">
             <Target size={20} />
