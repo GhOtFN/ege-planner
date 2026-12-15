@@ -4,6 +4,8 @@ from contextlib import asynccontextmanager
 from uuid import UUID
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from pathlib import Path
 from sqlalchemy import text, select
 from app.config import settings, APP_START_TIME
 from app.db import engine, async_session
@@ -22,6 +24,8 @@ from app.admin.router import router as admin_router
 from app.diagnostics.router import router as diagnostics_router
 from app.subjects.router import router as subjects_router
 from app.public.router import router as public_router # <--- ВАЖНО: Для публичной статистики
+from app.chat.router import router as chat_router
+from app.boards.router import router as boards_router
 
 from app.scheduler import scheduler
 from app.bot.bot import bot, dp
@@ -60,6 +64,8 @@ MIGRATIONS = [
     "CREATE INDEX IF NOT EXISTS ix_request_logs_user_created ON request_logs (user_id, created_at)",
     # Защита от повторного уведомления «занятие закончилось».
     "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS end_notified_at TIMESTAMP WITH TIME ZONE",
+    # Настройки оформления чатов.
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS chat_settings JSON",
 ]
 
 
@@ -169,6 +175,10 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
+# Файлы из чатов
+Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
+app.mount("/uploads", StaticFiles(directory=settings.upload_dir), name="uploads")
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[settings.frontend_url],
@@ -229,6 +239,8 @@ app.include_router(admin_router)
 app.include_router(diagnostics_router)
 app.include_router(subjects_router)
 app.include_router(public_router) # <--- ВАЖНО: Подключаем публичную статистику
+app.include_router(chat_router)
+app.include_router(boards_router)
 
 
 @app.get("/health")
