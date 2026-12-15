@@ -76,6 +76,8 @@ class TaskUpdate(BaseModel):
     subject_id: UUID | None = None
     status: str | None = None
     notes: str | None = None
+    is_deadline: bool | None = None
+    reminder_offsets: list[int] | None = None
 
 # --- Пробники (Mock Exams) ---
 class MockExamCreate(BaseModel):
