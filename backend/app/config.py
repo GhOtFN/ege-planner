@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     vapid_subject: str = "mailto:admin@example.com"
     # Внешнее определение гео по IP (ipwho.is). Можно отключить переменной GEOIP_ENABLED=false
     geoip_enabled: bool = True
+    # Куда складывать файлы из чатов.
+    upload_dir: str = "uploads"
 
     class Config:
         env_file = ".env"
