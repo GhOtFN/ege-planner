@@ -251,7 +251,7 @@ class ChatAttachment(Base):
     name: Mapped[str] = mapped_column(String, nullable=False)
     mime: Mapped[str] = mapped_column(String, default="application/octet-stream")
     size: Mapped[int] = mapped_column(Integer, default=0)
-    kind: Mapped[str] = mapped_column(String(16), default="file")  # image / pdf / file
+    kind: Mapped[str] = mapped_column(String(16), default="file")  # image / video / video_note / pdf / file
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=func.now())
 
     __table_args__ = (
