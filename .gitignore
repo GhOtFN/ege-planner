@@ -10,6 +10,9 @@ frontend/next-env.d.ts
 backend/.env
 frontend/.env.local
 
+# uploads (файлы из чатов)
+backend/uploads/
+
 # python
 __pycache__/
 *.py[cod]
