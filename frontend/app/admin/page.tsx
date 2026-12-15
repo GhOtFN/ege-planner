@@ -457,7 +457,7 @@ export default function AdminPage() {
                       {message.content && <div className="text-sm text-gray-800 whitespace-pre-wrap mt-1">{message.content}</div>}
                       {message.attachments?.map((att: any) => (
                         <a key={att.id} href={`${process.env.NEXT_PUBLIC_API_URL || ""}${att.url}`} target="_blank" rel="noreferrer" className="text-xs text-blue-600 underline block mt-1">
-                          📎 {att.name}
+                          {att.kind === "video_note" ? "🎥 Видеокружок" : `📎 ${att.name}`}
                         </a>
                       ))}
                     </div>
