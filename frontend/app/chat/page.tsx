@@ -1,46 +1,1040 @@
 "use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { ArrowLeft, MessageCircle, Send, Users, Sparkles } from "lucide-react";
+import {
+  ArrowLeft, Check, ChevronLeft, Download, FileText, Image as ImageIcon,
+  Loader2, MessageCircle, Moon, Palette, Paperclip, Pencil, Plus, Search,
+  Send, Settings, Sun, Users, X,
+} from "lucide-react";
+import { API_URL, apiFetch, getAccessToken, refreshAccessToken } from "../lib/api";
+import { useAuth } from "../providers/AuthProvider";
+
+type Attachment = {
+  id: string;
+  url: string;
+  name: string;
+  mime: string;
+  size: number;
+  kind: "image" | "pdf" | "file";
+};
+
+type ChatUser = { id: string; username?: string | null; email?: string | null; display?: string };
+
+type Message = {
+  id: string;
+  conversation_id: string;
+  sender: ChatUser;
+  content: string;
+  created_at: string | null;
+  edited_at?: string | null;
+  attachments: Attachment[];
+};
+
+type Member = ChatUser & { role?: string };
+
+type Conversation = {
+  id: string;
+  type: "direct" | "group";
+  title: string;
+  members: Member[];
+  last_message: Message | null;
+  unread: number;
+  updated_at?: string | null;
+};
+
+type ChatSettings = {
+  theme: "light" | "dark" | "system";
+  accent: string;
+  wallpaper: "none" | "dots" | "gradient";
+  fontSize: "sm" | "md" | "lg";
+  sendOnEnter: boolean;
+};
+
+const DEFAULT_SETTINGS: ChatSettings = {
+  theme: "light",
+  accent: "#2563eb",
+  wallpaper: "dots",
+  fontSize: "md",
+  sendOnEnter: true,
+};
+
+const ACCENTS = ["#2563eb", "#0ea5e9", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#ec4899"];
+
+function displayName(user?: ChatUser | null) {
+  if (!user) return "Пользователь";
+  return user.username || user.email || user.display || user.id;
+}
+
+function fileUrl(url: string) {
+  if (/^https?:\/\//.test(url)) return url;
+  return `${API_URL}${url}`;
+}
+
+function formatSize(bytes: number) {
+  if (bytes < 1024) return `${bytes} Б`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} КБ`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} МБ`;
+}
+
+function formatTime(value?: string | null) {
+  if (!value) return "";
+  try {
+    return new Date(value).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+  } catch {
+    return "";
+  }
+}
+
+function formatDate(value?: string | null) {
+  if (!value) return "";
+  try {
+    return new Date(value).toLocaleDateString("ru-RU", { day: "2-digit", month: "short" });
+  } catch {
+    return "";
+  }
+}
+
+async function compressImage(file: File): Promise<File> {
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+  const image = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = dataUrl;
+  });
+  const maxSide = 1600;
+  const scale = Math.min(1, maxSide / Math.max(image.width, image.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(image.width * scale));
+  canvas.height = Math.max(1, Math.round(image.height * scale));
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return file;
+  ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.82));
+  if (!blob) return file;
+  const name = file.name.replace(/\.[^.]+$/, "") + ".jpg";
+  return new File([blob], name, { type: "image/jpeg" });
+}
 
 export default function ChatPage() {
+  const { user } = useAuth();
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [loadingMessages, setLoadingMessages] = useState(false);
+  const [input, setInput] = useState("");
+  const [sending, setSending] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editText, setEditText] = useState("");
+  const [typing, setTyping] = useState<string | null>(null);
+
+  const [newChatOpen, setNewChatOpen] = useState(false);
+  const [groupOpen, setGroupOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [userSearch, setUserSearch] = useState("");
+  const [userResults, setUserResults] = useState<ChatUser[]>([]);
+  const [groupTitle, setGroupTitle] = useState("");
+  const [groupMembers, setGroupMembers] = useState<string[]>([]);
+  const [searchLoading, setSearchLoading] = useState(false);
+
+  const [imagePreview, setImagePreview] = useState<{ file: File; url: string } | null>(null);
+  const [viewer, setViewer] = useState<Attachment | null>(null);
+  const [settings, setSettings] = useState<ChatSettings>(DEFAULT_SETTINGS);
+  const [systemDark, setSystemDark] = useState(false);
+  const [toast, setToast] = useState<{ text: string; type: "success" | "error" } | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const reconnectRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const disposedRef = useRef(false);
+  const activeIdRef = useRef<string | null>(null);
+  const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const settingsReadyRef = useRef(false);
+  const settingsSaveRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTypingSentRef = useRef(0);
+
+  const showToast = (text: string, type: "success" | "error" = "success") => {
+    setToast({ text, type });
+    setTimeout(() => setToast(null), 3500);
+  };
+
+  useEffect(() => {
+    activeIdRef.current = activeId;
+  }, [activeId]);
+
+  const isDark = settings.theme === "dark" || (settings.theme === "system" && systemDark);
+
+  useEffect(() => {
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    setSystemDark(media.matches);
+    const handler = (event: MediaQueryListEvent) => setSystemDark(event.matches);
+    media.addEventListener("change", handler);
+    return () => media.removeEventListener("change", handler);
+  }, []);
+
+  const scrollToBottom = useCallback(() => {
+    setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 60);
+  }, []);
+
+  const loadConversations = useCallback(async () => {
+    const res = await apiFetch("/chat/conversations");
+    if (!res.ok) return;
+    const data: Conversation[] = await res.json();
+    setConversations(data);
+    setActiveId((prev) => prev || data[0]?.id || null);
+  }, []);
+
+  const loadMessages = useCallback(async (conversationId: string) => {
+    setLoadingMessages(true);
+    const res = await apiFetch(`/chat/conversations/${conversationId}/messages?limit=100`);
+    if (res.ok) {
+      setMessages(await res.json());
+      scrollToBottom();
+    }
+    setLoadingMessages(false);
+  }, [scrollToBottom]);
+
+  const loadSettings = useCallback(async () => {
+    const res = await apiFetch("/chat/settings");
+    if (res.ok) {
+      const data = await res.json();
+      setSettings({ ...DEFAULT_SETTINGS, ...(data || {}) });
+    }
+    settingsReadyRef.current = true;
+  }, []);
+
+  useEffect(() => {
+    loadConversations();
+    loadSettings();
+  }, [loadConversations, loadSettings]);
+
+  useEffect(() => {
+    setTyping(null);
+    if (!activeId) return;
+    loadMessages(activeId);
+    apiFetch(`/chat/conversations/${activeId}/read`, { method: "POST" }).catch(() => {});
+    setConversations((prev) => prev.map((c) => (c.id === activeId ? { ...c, unread: 0 } : c)));
+  }, [activeId, loadMessages]);
+
+  useEffect(() => {
+    if (!settingsReadyRef.current) return;
+    if (settingsSaveRef.current) clearTimeout(settingsSaveRef.current);
+    settingsSaveRef.current = setTimeout(() => {
+      apiFetch("/chat/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ settings }),
+      }).catch(() => {});
+    }, 400);
+    return () => {
+      if (settingsSaveRef.current) clearTimeout(settingsSaveRef.current);
+    };
+  }, [settings]);
+
+  const updateConversationFromMessage = useCallback((message: Message, incrementUnread: boolean) => {
+    setConversations((prev) => {
+      const index = prev.findIndex((c) => c.id === message.conversation_id);
+      if (index === -1) {
+        loadConversations();
+        return prev;
+      }
+      const conversation = prev[index];
+      const updated: Conversation = {
+        ...conversation,
+        last_message: message,
+        unread: incrementUnread ? conversation.unread + 1 : 0,
+        updated_at: message.created_at,
+      };
+      return [updated, ...prev.filter((c) => c.id !== conversation.id)];
+    });
+  }, [loadConversations]);
+
+  const handleSocketMessage = useCallback((event: MessageEvent) => {
+    let payload: any;
+    try {
+      payload = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    if (payload.type === "new_message" && payload.message) {
+      const message: Message = payload.message;
+      const isActive = message.conversation_id === activeIdRef.current;
+      if (isActive) {
+        setMessages((prev) => (prev.some((m) => m.id === message.id) ? prev : [...prev, message]));
+        scrollToBottom();
+      }
+      updateConversationFromMessage(message, !isActive && message.sender?.id !== user?.id);
+    } else if (payload.type === "message_updated" && payload.message) {
+      const message: Message = payload.message;
+      if (message.conversation_id === activeIdRef.current) {
+        setMessages((prev) => prev.map((m) => (m.id === message.id ? message : m)));
+      }
+      setConversations((prev) => prev.map((c) => (
+        c.id === message.conversation_id && c.last_message?.id === message.id
+          ? { ...c, last_message: message }
+          : c
+      )));
+    } else if (payload.type === "conversation_created" && payload.conversation) {
+      const conversation: Conversation = payload.conversation;
+      setConversations((prev) => (
+        prev.some((c) => c.id === conversation.id)
+          ? prev
+          : [conversation, ...prev]
+      ));
+    } else if (payload.type === "typing" && payload.conversation_id === activeIdRef.current) {
+      setTyping(payload.user || "Кто-то");
+      if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+      typingTimerRef.current = setTimeout(() => setTyping(null), 2200);
+    }
+  }, [scrollToBottom, updateConversationFromMessage, user?.id]);
+
+  const connectSocket = useCallback(async (forceRefresh = false) => {
+    if (disposedRef.current) return;
+    if (forceRefresh) await refreshAccessToken();
+    const token = getAccessToken();
+    if (!token) return;
+    if (wsRef.current && wsRef.current.readyState <= WebSocket.OPEN) return;
+
+    const base = (API_URL || (typeof window !== "undefined" ? window.location.origin : "")).replace(/^http/, "ws");
+    const socket = new WebSocket(`${base}/chat/ws?token=${encodeURIComponent(token)}`);
+    wsRef.current = socket;
+
+    socket.onmessage = handleSocketMessage;
+    socket.onclose = (event) => {
+      wsRef.current = null;
+      if (disposedRef.current) return;
+      const delay = event.code === 1008 ? 1200 : 2500;
+      reconnectRef.current = setTimeout(() => connectSocket(event.code === 1008), delay);
+    };
+    socket.onerror = () => {
+      try { socket.close(); } catch {}
+    };
+  }, [handleSocketMessage]);
+
+  useEffect(() => {
+    disposedRef.current = false;
+    connectSocket();
+    const ping = setInterval(() => {
+      const socket = wsRef.current;
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "ping" }));
+      }
+    }, 25000);
+    return () => {
+      disposedRef.current = true;
+      clearInterval(ping);
+      if (reconnectRef.current) clearTimeout(reconnectRef.current);
+      if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+      wsRef.current?.close();
+      wsRef.current = null;
+    };
+  }, [connectSocket]);
+
+  useEffect(() => {
+    scrollToBottom();
+  }, [messages.length, scrollToBottom]);
+
+  const activeConversation = conversations.find((c) => c.id === activeId) || null;
+
+  const sendMessage = async () => {
+    if (!activeId) return;
+    const content = input.trim();
+    if (!content && attachments.length === 0) return;
+    setSending(true);
+    try {
+      const res = await apiFetch(`/chat/conversations/${activeId}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content, attachment_ids: attachments.map((a) => a.id) }),
+      });
+      if (res.ok) {
+        const message: Message = await res.json();
+        setMessages((prev) => (prev.some((m) => m.id === message.id) ? prev : [...prev, message]));
+        updateConversationFromMessage(message, false);
+        setInput("");
+        setAttachments([]);
+        scrollToBottom();
+      } else {
+        const data = await res.json().catch(() => ({}));
+        showToast(data.detail || "Не удалось отправить сообщение", "error");
+      }
+    } catch {
+      showToast("Нет связи с сервером", "error");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const saveEdit = async (messageId: string) => {
+    const content = editText.trim();
+    if (!content) return;
+    const res = await apiFetch(`/chat/messages/${messageId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content }),
+    });
+    if (res.ok) {
+      const updated: Message = await res.json();
+      setMessages((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+      setEditingId(null);
+      setEditText("");
+    } else {
+      showToast("Не удалось изменить сообщение", "error");
+    }
+  };
+
+  const uploadFile = async (file: File) => {
+    setUploading(true);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      const res = await apiFetch("/chat/upload", { method: "POST", body: form });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        showToast(data.detail || "Не удалось загрузить файл", "error");
+        return;
+      }
+      const attachment: Attachment = await res.json();
+      setAttachments((prev) => [...prev, attachment]);
+    } catch {
+      showToast("Не удалось загрузить файл", "error");
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const onPickFile = async (file: File | null) => {
+    if (!file) return;
+    if (file.type.startsWith("image/")) {
+      setImagePreview({ file, url: URL.createObjectURL(file) });
+      return;
+    }
+    await uploadFile(file);
+  };
+
+  const confirmImage = async (compressed: boolean) => {
+    if (!imagePreview) return;
+    const file = compressed ? await compressImage(imagePreview.file) : imagePreview.file;
+    URL.revokeObjectURL(imagePreview.url);
+    setImagePreview(null);
+    await uploadFile(file);
+  };
+
+  const searchUsers = async (query: string) => {
+    setSearchLoading(true);
+    const res = await apiFetch(`/chat/users?q=${encodeURIComponent(query)}`);
+    if (res.ok) setUserResults(await res.json());
+    setSearchLoading(false);
+  };
+
+  const openNewChat = () => {
+    setNewChatOpen(true);
+    setUserSearch("");
+    searchUsers("");
+  };
+
+  const openGroup = () => {
+    setGroupOpen(true);
+    setGroupTitle("");
+    setGroupMembers([]);
+    setUserSearch("");
+    searchUsers("");
+  };
+
+  const startDirect = async (target: ChatUser) => {
+    const res = await apiFetch("/chat/conversations/direct", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: target.id }),
+    });
+    if (res.ok) {
+      const conversation: Conversation = await res.json();
+      setConversations((prev) => (
+        prev.some((c) => c.id === conversation.id) ? prev : [conversation, ...prev]
+      ));
+      setActiveId(conversation.id);
+      setNewChatOpen(false);
+    } else {
+      const data = await res.json().catch(() => ({}));
+      showToast(data.detail || "Не удалось создать чат", "error");
+    }
+  };
+
+  const createGroup = async () => {
+    if (!groupTitle.trim()) return showToast("Введите название группы", "error");
+    const res = await apiFetch("/chat/conversations/group", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: groupTitle, member_ids: groupMembers }),
+    });
+    if (res.ok) {
+      const conversation: Conversation = await res.json();
+      setConversations((prev) => (
+        prev.some((c) => c.id === conversation.id) ? prev : [conversation, ...prev]
+      ));
+      setActiveId(conversation.id);
+      setGroupOpen(false);
+    } else {
+      const data = await res.json().catch(() => ({}));
+      showToast(data.detail || "Не удалось создать группу", "error");
+    }
+  };
+
+  const notifyTyping = () => {
+    if (!activeId) return;
+    const now = Date.now();
+    if (now - lastTypingSentRef.current < 1200) return;
+    lastTypingSentRef.current = now;
+    const socket = wsRef.current;
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: "typing", conversation_id: activeId }));
+    }
+  };
+
+  const onInputKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === "Enter" && !event.shiftKey && settings.sendOnEnter) {
+      event.preventDefault();
+      sendMessage();
+    }
+  };
+
+  const fontSize = settings.fontSize === "sm" ? 13 : settings.fontSize === "lg" ? 17 : 15;
+  const pageBackground = isDark ? "#0b1220" : "#eef2f7";
+  const panelBackground = isDark ? "#111827" : "#ffffff";
+  const borderColor = isDark ? "#1f2937" : "#e5e7eb";
+  const mutedText = isDark ? "#94a3b8" : "#64748b";
+  const ownBubble = settings.accent;
+  const otherBubble = isDark ? "#1f2937" : "#ffffff";
+  const wallpaperStyle = useMemo(() => {
+    if (settings.wallpaper === "dots") {
+      const dot = isDark ? "rgba(148,163,184,0.14)" : "rgba(100,116,139,0.16)";
+      return { backgroundImage: `radial-gradient(circle, ${dot} 1px, transparent 1px)`, backgroundSize: "18px 18px" };
+    }
+    if (settings.wallpaper === "gradient") {
+      return {
+        backgroundImage: isDark
+          ? "linear-gradient(135deg, #0b1220 0%, #1e1b4b 50%, #0f172a 100%)"
+          : "linear-gradient(135deg, #eff6ff 0%, #faf5ff 50%, #ecfeff 100%)",
+      };
+    }
+    return {};
+  }, [settings.wallpaper, isDark]);
+
   return (
-    <div className="max-w-3xl mx-auto p-4 md:p-6 mt-4">
-      <div className="flex items-center gap-3 mb-6">
-        <Link href="/" className="p-2 bg-gray-100 rounded-xl hover:bg-gray-200"><ArrowLeft size={20}/></Link>
-        <h1 className="text-xl md:text-2xl font-bold text-gray-800 flex items-center gap-2">
-          <MessageCircle size={24} className="text-blue-600" /> Чат
-        </h1>
-      </div>
-
-      <div className="bg-white rounded-2xl border shadow-sm p-8 text-center">
-        <div className="mx-auto w-16 h-16 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center mb-4">
-          <MessageCircle size={32} />
+    <div className="h-[100dvh] w-full flex overflow-hidden" style={{ background: pageBackground, color: isDark ? "#e5e7eb" : "#0f172a" }}>
+      {toast && (
+        <div className={`fixed top-4 right-4 z-[300] px-4 py-2.5 rounded-xl shadow-lg text-white text-sm ${toast.type === "success" ? "bg-emerald-600" : "bg-red-600"}`}>
+          {toast.text}
         </div>
-        <h2 className="text-xl font-bold text-gray-800 mb-2">Чат уже скоро</h2>
-        <p className="text-gray-500 text-sm max-w-md mx-auto">
-          Здесь появится переписка как в Telegram: личные сообщения, учебные чаты и обмен заданиями.
-        </p>
+      )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-6 text-left">
-          <div className="bg-gray-50 rounded-xl p-3">
-            <Users size={18} className="text-purple-500 mb-2" />
-            <p className="text-xs text-gray-600">Личные диалоги и группы</p>
-          </div>
-          <div className="bg-gray-50 rounded-xl p-3">
-            <Send size={18} className="text-blue-500 mb-2" />
-            <p className="text-xs text-gray-600">Быстрые сообщения</p>
-          </div>
-          <div className="bg-gray-50 rounded-xl p-3">
-            <Sparkles size={18} className="text-amber-500 mb-2" />
-            <p className="text-xs text-gray-600">Обмен решениями</p>
-          </div>
+      <aside
+        className={`${activeId ? "hidden md:flex" : "flex"} w-full md:w-[360px] shrink-0 flex-col border-r`}
+        style={{ background: panelBackground, borderColor }}
+      >
+        <div className="px-4 py-3 flex items-center gap-2 border-b" style={{ borderColor }}>
+          <Link href="/" className="p-2 rounded-xl hover:bg-black/5 dark:hover:bg-white/10" title="На главную">
+            <ArrowLeft size={20} />
+          </Link>
+          <div className="font-bold text-lg flex-1">Чаты</div>
+          <button onClick={openGroup} className="p-2 rounded-xl hover:bg-black/5" title="Создать группу">
+            <Users size={20} />
+          </button>
+          <button onClick={openNewChat} className="p-2 rounded-xl hover:bg-black/5" title="Новый чат">
+            <Plus size={20} />
+          </button>
+          <button onClick={() => setSettingsOpen(true)} className="p-2 rounded-xl hover:bg-black/5" title="Оформление">
+            <Settings size={20} />
+          </button>
         </div>
 
-        <div className="mt-6 flex gap-2">
-          <input disabled placeholder="Чат пока в разработке..." className="flex-1 border rounded-xl p-3 bg-gray-50 text-sm text-gray-400" />
-          <button disabled className="px-4 rounded-xl bg-gray-200 text-gray-400"><Send size={18} /></button>
+        <div className="p-3">
+          <div className="flex items-center gap-2 rounded-xl px-3 py-2" style={{ background: isDark ? "#0f172a" : "#f1f5f9" }}>
+            <Search size={16} style={{ color: mutedText }} />
+            <input
+              value={userSearch}
+              onChange={(event) => { setUserSearch(event.target.value); searchUsers(event.target.value); }}
+              placeholder="Поиск пользователей"
+              className="bg-transparent outline-none text-sm flex-1"
+              style={{ color: isDark ? "#e5e7eb" : "#0f172a" }}
+            />
+          </div>
         </div>
-      </div>
+
+        <div className="flex-1 overflow-y-auto">
+          {userSearch.trim() && (
+            <div className="px-3 pb-2">
+              <div className="text-[11px] uppercase tracking-wide px-2 mb-1" style={{ color: mutedText }}>Пользователи</div>
+              {searchLoading && <div className="p-2 text-sm" style={{ color: mutedText }}>Ищем...</div>}
+              {!searchLoading && userResults.length === 0 && (
+                <div className="p-2 text-sm" style={{ color: mutedText }}>Никого не нашли</div>
+              )}
+              {userResults.map((u) => (
+                <button
+                  key={u.id}
+                  onClick={() => startDirect(u)}
+                  className="w-full flex items-center gap-3 p-2 rounded-xl text-left hover:bg-black/5"
+                >
+                  <div className="w-9 h-9 rounded-full flex items-center justify-center text-white text-sm font-semibold" style={{ background: settings.accent }}>
+                    {displayName(u).slice(0, 1).toUpperCase()}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium truncate">{displayName(u)}</div>
+                    {u.email && u.username && <div className="text-xs truncate" style={{ color: mutedText }}>{u.email}</div>}
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {conversations.length === 0 && !userSearch.trim() && (
+            <div className="p-6 text-center text-sm" style={{ color: mutedText }}>
+              Пока нет чатов. Нажмите «+», чтобы начать переписку.
+            </div>
+          )}
+
+          {conversations.map((conversation) => {
+            const active = conversation.id === activeId;
+            const last = conversation.last_message;
+            const preview = last
+              ? (last.content || (last.attachments.length ? `📎 ${last.attachments[0].name}` : "Сообщение"))
+              : "Нет сообщений";
+            return (
+              <button
+                key={conversation.id}
+                onClick={() => setActiveId(conversation.id)}
+                className={`w-full flex items-center gap-3 px-3 py-2.5 text-left transition-colors ${active ? "bg-blue-500/10" : "hover:bg-black/5"}`}
+              >
+                <div className="w-11 h-11 rounded-full flex items-center justify-center text-white font-semibold shrink-0" style={{ background: settings.accent }}>
+                  {conversation.type === "group" ? <Users size={20} /> : conversation.title.slice(0, 1).toUpperCase()}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <div className="font-semibold text-sm truncate flex-1">{conversation.title}</div>
+                    <div className="text-[11px] shrink-0" style={{ color: mutedText }}>{formatDate(last?.created_at)}</div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <div className="text-xs truncate flex-1" style={{ color: mutedText }}>{preview}</div>
+                    {conversation.unread > 0 && (
+                      <span className="text-[10px] font-bold text-white rounded-full min-w-5 h-5 px-1.5 flex items-center justify-center" style={{ background: settings.accent }}>
+                        {conversation.unread}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </aside>
+
+      <section className={`${activeId ? "flex" : "hidden md:flex"} flex-1 flex-col min-w-0`} style={wallpaperStyle}>
+        {activeConversation ? (
+          <>
+            <header className="px-3 md:px-5 py-3 border-b flex items-center gap-3 shrink-0" style={{ background: panelBackground, borderColor }}>
+              <button onClick={() => setActiveId(null)} className="md:hidden p-2 rounded-xl hover:bg-black/5">
+                <ChevronLeft size={20} />
+              </button>
+              <div className="w-10 h-10 rounded-full flex items-center justify-center text-white font-semibold" style={{ background: settings.accent }}>
+                {activeConversation.type === "group" ? <Users size={18} /> : activeConversation.title.slice(0, 1).toUpperCase()}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="font-semibold truncate">{activeConversation.title}</div>
+                <div className="text-xs truncate" style={{ color: mutedText }}>
+                  {typing ? `${typing} печатает...` : activeConversation.type === "group"
+                    ? `${activeConversation.members.length} участников`
+                    : "личный чат"}
+                </div>
+              </div>
+            </header>
+
+            <div className="flex-1 overflow-y-auto px-3 md:px-6 py-4" style={{ fontSize }}>
+              {loadingMessages && (
+                <div className="flex justify-center py-10" style={{ color: mutedText }}>
+                  <Loader2 className="animate-spin" />
+                </div>
+              )}
+              {!loadingMessages && messages.length === 0 && (
+                <div className="text-center py-16 text-sm" style={{ color: mutedText }}>
+                  <MessageCircle className="mx-auto mb-2" size={28} />
+                  Здесь пока пусто. Напишите первое сообщение.
+                </div>
+              )}
+
+              {messages.map((message, index) => {
+                const own = message.sender.id === user?.id;
+                const showSender = activeConversation.type === "group" && !own &&
+                  (index === 0 || messages[index - 1].sender.id !== message.sender.id);
+                return (
+                  <div key={message.id} className={`flex mb-2 ${own ? "justify-end" : "justify-start"}`}>
+                    <div className={`max-w-[86%] md:max-w-[70%] rounded-2xl px-3.5 py-2 shadow-sm ${own ? "rounded-br-md" : "rounded-bl-md"}`} style={{ background: own ? ownBubble : otherBubble, color: own ? "#fff" : (isDark ? "#e5e7eb" : "#0f172a") }}>
+                      {showSender && (
+                        <div className="text-xs font-semibold mb-1" style={{ color: settings.accent }}>
+                          {displayName(message.sender)}
+                        </div>
+                      )}
+
+                      {message.attachments.map((attachment) => (
+                        <div key={attachment.id} className="mb-1.5">
+                          {attachment.kind === "image" ? (
+                            <button onClick={() => setViewer(attachment)} className="block">
+                              <img
+                                src={fileUrl(attachment.url)}
+                                alt={attachment.name}
+                                className="rounded-xl max-h-72 w-auto object-cover"
+                                loading="lazy"
+                              />
+                            </button>
+                          ) : (
+                            <button
+                              onClick={() => setViewer(attachment)}
+                              className={`flex items-center gap-2 rounded-xl px-3 py-2 text-left w-full ${own ? "bg-white/15" : "bg-black/5"}`}
+                            >
+                              {attachment.kind === "pdf" ? <FileText size={22} /> : <Paperclip size={22} />}
+                              <div className="min-w-0">
+                                <div className="text-sm font-medium truncate max-w-[220px]">{attachment.name}</div>
+                                <div className="text-[11px] opacity-70">{formatSize(attachment.size)} · {attachment.kind === "pdf" ? "PDF" : "файл"}</div>
+                              </div>
+                            </button>
+                          )}
+                        </div>
+                      ))}
+
+                      {editingId === message.id ? (
+                        <div className="min-w-[200px]">
+                          <textarea
+                            value={editText}
+                            onChange={(event) => setEditText(event.target.value)}
+                            className="w-full rounded-xl p-2 text-sm text-gray-900 bg-white/90 outline-none resize-none"
+                            rows={2}
+                            autoFocus
+                          />
+                          <div className="flex justify-end gap-2 mt-1">
+                            <button onClick={() => { setEditingId(null); setEditText(""); }} className="text-xs opacity-80">Отмена</button>
+                            <button onClick={() => saveEdit(message.id)} className="text-xs font-semibold flex items-center gap-1">
+                              <Check size={14} /> Сохранить
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        message.content && <div className="whitespace-pre-wrap break-words">{message.content}</div>
+                      )}
+
+                      <div className={`flex items-center gap-2 mt-1 ${own ? "justify-end" : "justify-start"}`}>
+                        {message.edited_at && <span className="text-[10px] opacity-60">изменено</span>}
+                        <span className="text-[10px] opacity-60">{formatTime(message.created_at)}</span>
+                        {own && editingId !== message.id && (
+                          <button
+                            onClick={() => { setEditingId(message.id); setEditText(message.content); }}
+                            className="opacity-60 hover:opacity-100"
+                            title="Редактировать"
+                          >
+                            <Pencil size={12} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+              <div ref={bottomRef} />
+            </div>
+
+            <div className="p-3 md:p-4 border-t shrink-0" style={{ background: panelBackground, borderColor }}>
+              {attachments.length > 0 && (
+                <div className="flex flex-wrap gap-2 mb-2">
+                  {attachments.map((attachment) => (
+                    <div key={attachment.id} className="flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-xs" style={{ background: isDark ? "#1f2937" : "#f1f5f9" }}>
+                      {attachment.kind === "image" ? <ImageIcon size={14} /> : <Paperclip size={14} />}
+                      <span className="max-w-[180px] truncate">{attachment.name}</span>
+                      <button onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== attachment.id))} className="opacity-60 hover:opacity-100">
+                        <X size={13} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex items-end gap-2">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  className="hidden"
+                  onChange={(event) => { onPickFile(event.target.files?.[0] || null); event.target.value = ""; }}
+                />
+                <button
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={uploading}
+                  className="p-2.5 rounded-xl hover:bg-black/5 disabled:opacity-50"
+                  title="Прикрепить файл"
+                >
+                  {uploading ? <Loader2 size={20} className="animate-spin" /> : <Paperclip size={20} />}
+                </button>
+                <textarea
+                  value={input}
+                  onChange={(event) => { setInput(event.target.value); notifyTyping(); }}
+                  onKeyDown={onInputKeyDown}
+                  placeholder="Написать сообщение..."
+                  rows={1}
+                  className="flex-1 rounded-2xl px-4 py-2.5 outline-none resize-none max-h-32 text-sm"
+                  style={{ background: isDark ? "#0f172a" : "#f1f5f9", color: isDark ? "#e5e7eb" : "#0f172a" }}
+                />
+                <button
+                  onClick={sendMessage}
+                  disabled={sending || (!input.trim() && attachments.length === 0)}
+                  className="p-2.5 rounded-xl text-white disabled:opacity-40"
+                  style={{ background: settings.accent }}
+                  title="Отправить"
+                >
+                  {sending ? <Loader2 size={20} className="animate-spin" /> : <Send size={20} />}
+                </button>
+              </div>
+            </div>
+          </>
+        ) : (
+          <div className="flex-1 flex items-center justify-center text-sm" style={{ color: mutedText }}>
+            <div className="text-center">
+              <MessageCircle className="mx-auto mb-3" size={36} />
+              Выберите чат или начните новый
+            </div>
+          </div>
+        )}
+      </section>
+
+      {newChatOpen && (
+        <div className="fixed inset-0 z-[200] bg-black/50 flex items-center justify-center p-4" onClick={() => setNewChatOpen(false)}>
+          <div className="w-full max-w-md rounded-2xl p-4 shadow-2xl" style={{ background: panelBackground }} onClick={(event) => event.stopPropagation()}>
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="font-bold text-lg">Новый чат</h3>
+              <button onClick={() => setNewChatOpen(false)}><X size={20} /></button>
+            </div>
+            <input
+              value={userSearch}
+              onChange={(event) => { setUserSearch(event.target.value); searchUsers(event.target.value); }}
+              placeholder="Имя пользователя или email"
+              className="w-full rounded-xl px-3 py-2.5 text-sm outline-none mb-3"
+              style={{ background: isDark ? "#0f172a" : "#f1f5f9" }}
+              autoFocus
+            />
+            <div className="max-h-80 overflow-y-auto">
+              {userResults.map((u) => (
+                <button key={u.id} onClick={() => startDirect(u)} className="w-full flex items-center gap-3 p-2.5 rounded-xl text-left hover:bg-black/5">
+                  <div className="w-9 h-9 rounded-full text-white flex items-center justify-center text-sm font-semibold" style={{ background: settings.accent }}>
+                    {displayName(u).slice(0, 1).toUpperCase()}
+                  </div>
+                  <div>
+                    <div className="text-sm font-medium">{displayName(u)}</div>
+                    {u.email && <div className="text-xs" style={{ color: mutedText }}>{u.email}</div>}
+                  </div>
+                </button>
+              ))}
+              {!searchLoading && userResults.length === 0 && <div className="text-sm p-4 text-center" style={{ color: mutedText }}>Пользователи не найдены</div>}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {groupOpen && (
+        <div className="fixed inset-0 z-[200] bg-black/50 flex items-center justify-center p-4" onClick={() => setGroupOpen(false)}>
+          <div className="w-full max-w-md rounded-2xl p-4 shadow-2xl" style={{ background: panelBackground }} onClick={(event) => event.stopPropagation()}>
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="font-bold text-lg">Новая группа</h3>
+              <button onClick={() => setGroupOpen(false)}><X size={20} /></button>
+            </div>
+            <input
+              value={groupTitle}
+              onChange={(event) => setGroupTitle(event.target.value)}
+              placeholder="Название группы"
+              className="w-full rounded-xl px-3 py-2.5 text-sm outline-none mb-2"
+              style={{ background: isDark ? "#0f172a" : "#f1f5f9" }}
+              autoFocus
+            />
+            <input
+              value={userSearch}
+              onChange={(event) => { setUserSearch(event.target.value); searchUsers(event.target.value); }}
+              placeholder="Найти участников"
+              className="w-full rounded-xl px-3 py-2.5 text-sm outline-none mb-2"
+              style={{ background: isDark ? "#0f172a" : "#f1f5f9" }}
+            />
+            <div className="max-h-64 overflow-y-auto mb-3">
+              {userResults.map((u) => {
+                const checked = groupMembers.includes(u.id);
+                return (
+                  <button
+                    key={u.id}
+                    onClick={() => setGroupMembers((prev) => checked ? prev.filter((id) => id !== u.id) : [...prev, u.id])}
+                    className="w-full flex items-center gap-3 p-2.5 rounded-xl text-left hover:bg-black/5"
+                  >
+                    <div className={`w-5 h-5 rounded-md border flex items-center justify-center ${checked ? "text-white" : ""}`} style={{ background: checked ? settings.accent : "transparent", borderColor }}>
+                      {checked && <Check size={13} />}
+                    </div>
+                    <div className="text-sm">{displayName(u)}</div>
+                  </button>
+                );
+              })}
+            </div>
+            <button onClick={createGroup} className="w-full py-2.5 rounded-xl text-white font-medium" style={{ background: settings.accent }}>
+              Создать группу
+            </button>
+          </div>
+        </div>
+      )}
+
+      {settingsOpen && (
+        <div className="fixed inset-0 z-[200] bg-black/50 flex items-center justify-center p-4" onClick={() => setSettingsOpen(false)}>
+          <div className="w-full max-w-md rounded-2xl p-5 shadow-2xl" style={{ background: panelBackground }} onClick={(event) => event.stopPropagation()}>
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="font-bold text-lg flex items-center gap-2"><Palette size={18} /> Оформление чата</h3>
+              <button onClick={() => setSettingsOpen(false)}><X size={20} /></button>
+            </div>
+
+            <div className="space-y-4 text-sm">
+              <div>
+                <div className="font-medium mb-2">Тема</div>
+                <div className="flex gap-2">
+                  {[
+                    { value: "light", label: "Светлая", icon: <Sun size={16} /> },
+                    { value: "dark", label: "Тёмная", icon: <Moon size={16} /> },
+                    { value: "system", label: "Системная", icon: <Settings size={16} /> },
+                  ].map((option) => (
+                    <button
+                      key={option.value}
+                      onClick={() => setSettings({ ...settings, theme: option.value as ChatSettings["theme"] })}
+                      className={`flex-1 flex items-center justify-center gap-1.5 py-2 rounded-xl border ${settings.theme === option.value ? "font-semibold" : ""}`}
+                      style={{ borderColor: settings.theme === option.value ? settings.accent : borderColor }}
+                    >
+                      {option.icon} {option.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <div className="font-medium mb-2">Акцентный цвет</div>
+                <div className="flex gap-2 flex-wrap">
+                  {ACCENTS.map((color) => (
+                    <button
+                      key={color}
+                      onClick={() => setSettings({ ...settings, accent: color })}
+                      className="w-8 h-8 rounded-full flex items-center justify-center"
+                      style={{ background: color }}
+                      title={color}
+                    >
+                      {settings.accent === color && <Check size={16} className="text-white" />}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <div className="font-medium mb-2">Фон чата</div>
+                <div className="flex gap-2">
+                  {[
+                    { value: "none", label: "Без фона" },
+                    { value: "dots", label: "Точки" },
+                    { value: "gradient", label: "Градиент" },
+                  ].map((option) => (
+                    <button
+                      key={option.value}
+                      onClick={() => setSettings({ ...settings, wallpaper: option.value as ChatSettings["wallpaper"] })}
+                      className={`flex-1 py-2 rounded-xl border ${settings.wallpaper === option.value ? "font-semibold" : ""}`}
+                      style={{ borderColor: settings.wallpaper === option.value ? settings.accent : borderColor }}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <div className="font-medium mb-2">Размер шрифта</div>
+                <div className="flex gap-2">
+                  {[
+                    { value: "sm", label: "Мелкий" },
+                    { value: "md", label: "Обычный" },
+                    { value: "lg", label: "Крупный" },
+                  ].map((option) => (
+                    <button
+                      key={option.value}
+                      onClick={() => setSettings({ ...settings, fontSize: option.value as ChatSettings["fontSize"] })}
+                      className={`flex-1 py-2 rounded-xl border ${settings.fontSize === option.value ? "font-semibold" : ""}`}
+                      style={{ borderColor: settings.fontSize === option.value ? settings.accent : borderColor }}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label className="flex items-center justify-between gap-3 cursor-pointer">
+                <span className="font-medium">Отправлять по Enter</span>
+                <input
+                  type="checkbox"
+                  checked={settings.sendOnEnter}
+                  onChange={(event) => setSettings({ ...settings, sendOnEnter: event.target.checked })}
+                  className="w-4 h-4"
+                />
+              </label>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {imagePreview && (
+        <div className="fixed inset-0 z-[250] bg-black/70 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl p-4 max-w-md w-full shadow-2xl">
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="font-bold text-gray-900">Отправить фото</h3>
+              <button onClick={() => { URL.revokeObjectURL(imagePreview.url); setImagePreview(null); }} className="text-gray-500"><X size={20} /></button>
+            </div>
+            <img src={imagePreview.url} alt="preview" className="rounded-xl max-h-[50vh] w-full object-contain bg-gray-100" />
+            <p className="text-xs text-gray-500 mt-2">Сжатое фото отправится быстрее и займёт меньше места. Файлом — без потери качества.</p>
+            <div className="flex gap-2 mt-4">
+              <button onClick={() => confirmImage(true)} className="flex-1 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-medium">Сжать и отправить</button>
+              <button onClick={() => confirmImage(false)} className="flex-1 py-2.5 rounded-xl border border-gray-300 text-sm font-medium text-gray-700">Отправить файлом</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {viewer && (
+        <div className="fixed inset-0 z-[260] bg-black/80 flex items-center justify-center p-4" onClick={() => setViewer(null)}>
+          <div className="w-full max-w-4xl max-h-[90vh] flex flex-col" onClick={(event) => event.stopPropagation()}>
+            <div className="flex items-center justify-between text-white mb-2 gap-3">
+              <div className="font-medium truncate">{viewer.name}</div>
+              <div className="flex items-center gap-3">
+                <a href={fileUrl(viewer.url)} download={viewer.name} className="flex items-center gap-1 text-sm bg-white/15 px-3 py-1.5 rounded-lg">
+                  <Download size={15} /> Скачать
+                </a>
+                <button onClick={() => setViewer(null)}><X size={22} /></button>
+              </div>
+            </div>
+            {viewer.kind === "image" ? (
+              <img src={fileUrl(viewer.url)} alt={viewer.name} className="max-h-[80vh] object-contain rounded-xl" />
+            ) : viewer.kind === "pdf" ? (
+              <iframe src={fileUrl(viewer.url)} title={viewer.name} className="w-full h-[80vh] rounded-xl bg-white" />
+            ) : (
+              <div className="bg-white rounded-xl p-6 text-center text-gray-700">
+                <FileText className="mx-auto mb-3" size={40} />
+                <div className="font-medium mb-1">{viewer.name}</div>
+                <div className="text-sm text-gray-500 mb-4">{formatSize(viewer.size)}</div>
+                <a href={fileUrl(viewer.url)} download={viewer.name} className="inline-flex items-center gap-2 bg-blue-600 text-white px-4 py-2 rounded-xl">
+                  <Download size={16} /> Скачать файл
+                </a>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
