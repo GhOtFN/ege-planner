@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -450,6 +450,7 @@ async def mark_read(
 @router.post("/upload")
 async def upload_file(
     file: UploadFile = File(...),
+    as_note: bool = Form(False),
     current: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -467,6 +468,9 @@ async def upload_file(
     mime = file.content_type or mimetypes.guess_type(original_name)[0] or "application/octet-stream"
     if mime.startswith("image/"):
         kind = "image"
+    elif mime.startswith("video/"):
+        # Кружок — короткое видео из камеры, которое показывается круглым.
+        kind = "video_note" if as_note else "video"
     elif mime == "application/pdf" or original_name.lower().endswith(".pdf"):
         kind = "pdf"
     else:
