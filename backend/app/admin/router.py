@@ -10,10 +10,13 @@ from app.auth.deps import require_admin, require_superadmin
 from app.auth.jwt import create_access_token
 from app.schemas import AdminActionRequest
 from app.activity.utils import log_action
-from app.models import BotMessage
-from app.schemas import AdminPushReq, AdminTelegramReq
+from app.models import BotMessage, Conversation, ConversationMember, ChatMessage
+from app.schemas import AdminPushReq, AdminTelegramReq, AdminUserUpdate
 from app.bot.bot import bot
 from app.scheduler import send_push_to_user
+from app.chat.router import _conversation_payload, _serialize_messages
+from sqlalchemy import func
+import re
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -209,3 +212,94 @@ async def admin_send_telegram(
     except Exception as e:
         raise HTTPException(500, f"Ошибка: {e}")
     return {"ok": True}
+
+
+@router.patch("/users/{user_id}")
+async def admin_update_user(
+    user_id: UUID,
+    data: AdminUserUpdate,
+    request: Request,
+    current: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Главный админ может менять логин и пароль пользователя без входа в его аккаунт."""
+    target = await db.get(User, user_id)
+    if not target:
+        raise HTTPException(404, "Пользователь не найден")
+
+    before_state = {"username": target.username}
+
+    if data.username is not None:
+        username = data.username.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{3,32}", username):
+            raise HTTPException(400, "Логин: 3-32 символа, только буквы, цифры, точка, дефис и _")
+        exists_res = await db.execute(
+            select(User).where(func.lower(User.username) == username.lower(), User.id != target.id)
+        )
+        if exists_res.scalar_one_or_none():
+            raise HTTPException(400, "Этот логин уже занят")
+        target.username = username
+
+    if data.password is not None:
+        if len(data.password) < 6:
+            raise HTTPException(400, "Пароль должен быть не короче 6 символов")
+        target.password_hash = pwd_context.hash(data.password[:72])
+
+    await log_action(
+        request, db, "ADMIN_USER_UPDATE",
+        entity_type="user", entity_id=str(target.id),
+        before_state=before_state,
+        after_state={"username": target.username, "password_changed": data.password is not None},
+    )
+    await db.commit()
+    return {"ok": True, "username": target.username}
+
+
+@router.get("/chats")
+async def admin_list_chats(
+    current: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Все чаты платформы + ключи шифрования. Доступно администратору."""
+    convs_res = await db.execute(select(Conversation).order_by(Conversation.updated_at.desc()))
+    convs = convs_res.scalars().all()
+    result = []
+    for conv in convs:
+        members_res = await db.execute(
+            select(ConversationMember, User)
+            .join(User, ConversationMember.user_id == User.id)
+            .where(ConversationMember.conversation_id == conv.id)
+        )
+        members = list(members_res.all())
+        item = await _conversation_payload(db, conv, current.id, members)
+        if conv.type == "direct":
+            names = [user.username or user.email or str(user.id) for _, user in members]
+            item["title"] = " ↔ ".join(names) or "Личный чат"
+        count = await db.execute(
+            select(func.count(ChatMessage.id)).where(ChatMessage.conversation_id == conv.id)
+        )
+        item["encryption_key"] = conv.encryption_key
+        item["message_count"] = count.scalar() or 0
+        result.append(item)
+    return result
+
+
+@router.get("/chats/{conversation_id}/messages")
+async def admin_chat_messages(
+    conversation_id: UUID,
+    current: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    conv = await db.get(Conversation, conversation_id)
+    if not conv:
+        raise HTTPException(404, "Чат не найден")
+    res = await db.execute(
+        select(ChatMessage)
+        .where(ChatMessage.conversation_id == conversation_id)
+        .order_by(ChatMessage.created_at.asc())
+        .limit(1000)
+    )
+    return {
+        "encryption_key": conv.encryption_key,
+        "messages": await _serialize_messages(db, conv, list(res.scalars().all())),
+    }
