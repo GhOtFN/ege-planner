@@ -1,7 +1,7 @@
 "use client";
 import { useState, useEffect } from "react";
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from "recharts";
-import { ArrowLeft, Plus, Target, MessageCircle } from "lucide-react";
+import { ArrowLeft, Plus, Target } from "lucide-react";
 import Link from "next/link";
 import { format } from "date-fns";
 import { ru } from "date-fns/locale";
@@ -62,14 +62,9 @@ export default function ExamsPage() {
           <Link href="/" className="p-2 bg-gray-100 rounded-xl hover:bg-gray-200"><ArrowLeft size={20}/></Link>
           <h1 className="text-xl md:text-2xl font-bold text-gray-800">Трекер пробников</h1>
         </div>
-        <div className="flex items-center gap-2">
-          <Link href="/chat" className="p-2 bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm" title="Чат">
-            <MessageCircle size={20} />
-          </Link>
-          <button onClick={() => { setIsModalOpen(true); setSubjectId(subjects[0]?.id || ""); }} className="flex items-center gap-2 bg-black text-white px-4 py-2 rounded-xl hover:bg-gray-800">
-            <Plus size={18} /> Добавить
-          </button>
-        </div>
+        <button onClick={() => { setIsModalOpen(true); setSubjectId(subjects[0]?.id || ""); }} className="flex items-center gap-2 bg-black text-white px-4 py-2 rounded-xl hover:bg-gray-800">
+          <Plus size={18} /> Добавить
+        </button>
       </div>
 
       <div className="bg-white p-4 md:p-6 rounded-2xl shadow-sm border mb-6">
