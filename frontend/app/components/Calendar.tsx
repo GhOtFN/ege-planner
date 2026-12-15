@@ -25,6 +25,7 @@ type Task = {
   notes?: string;
   is_deadline?: boolean;
   recurrence_rule?: string | null;
+  reminder_offsets?: number[];
 };
 
 // Тип для объединенной задачи
@@ -193,8 +194,27 @@ export function Calendar() {
     setNewDuration(task.duration_min);
     setNewNotes(task.notes || "");
     setIsDeadline(!!task.is_deadline);
-    setReminderOffsets([30]);
+    // Восстанавливаем сохранённые напоминания, а не сбрасываем их на 30 минут.
+    if (task.is_deadline) {
+      setReminderOffsets([]);
+    } else if (task.reminder_offsets && task.reminder_offsets.length > 0) {
+      setReminderOffsets(task.reminder_offsets);
+    } else {
+      setReminderOffsets([30]);
+    }
     setIsModalOpen(true);
+  };
+
+  const selectReminder = (value: number) => {
+    // Повторное нажатие по выбранному варианту не снимает его.
+    setReminderOffsets(prev => prev.includes(value) ? prev : [...prev, value]);
+  };
+
+  const removeReminder = (value: number) => {
+    setReminderOffsets(prev => {
+      if (prev.length <= 1) return prev; // хотя бы одно напоминание должно остаться
+      return prev.filter(x => x !== value);
+    });
   };
 
   const getSubjectColor = (id: string | null) => subjects.find(s => s.id === id)?.color || "#9CA3AF";
@@ -433,16 +453,35 @@ export function Calendar() {
                 <div>
                   <label className="text-xs font-semibold text-gray-500 uppercase">Напоминания</label>
                   <div className="flex flex-wrap gap-2 mt-1">
-                    {REMINDER_OPTIONS.map(o => (
-                      <button
-                        key={o.v}
-                        type="button"
-                        onClick={() => setReminderOffsets(prev => prev.includes(o.v) ? prev.filter(x => x !== o.v) : [...prev, o.v])}
-                        className={`px-3 py-1.5 rounded-xl text-xs border transition-colors ${reminderOffsets.includes(o.v) ? "bg-blue-600 text-white border-blue-600" : "bg-gray-50 text-gray-700 border-gray-200"}`}
-                      >
-                        {o.l}
-                      </button>
-                    ))}
+                    {REMINDER_OPTIONS.map(o => {
+                      const active = reminderOffsets.includes(o.v);
+                      return (
+                        <div
+                          key={o.v}
+                          className={`flex items-center rounded-xl border text-xs transition-colors ${active ? "bg-blue-600 text-white border-blue-600" : "bg-gray-50 text-gray-700 border-gray-200"} ${isDeadline ? "opacity-50" : ""}`}
+                        >
+                          <button
+                            type="button"
+                            disabled={isDeadline}
+                            onClick={() => selectReminder(o.v)}
+                            className="px-3 py-1.5 disabled:cursor-not-allowed"
+                          >
+                            {o.l}
+                          </button>
+                          {active && reminderOffsets.length > 1 && !isDeadline && (
+                            <button
+                              type="button"
+                              aria-label={`Убрать напоминание ${o.l}`}
+                              title="Убрать"
+                              onClick={() => removeReminder(o.v)}
+                              className="pl-1 pr-2 py-1.5 opacity-80 hover:opacity-100"
+                            >
+                              ×
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
 
