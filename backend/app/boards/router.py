@@ -65,9 +65,13 @@ async def _member_role(db: AsyncSession, board_id: UUID, user_id: UUID) -> str |
 _board_locks: dict[UUID, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 
+# Запись изменений идёт последовательно в фоне, чтобы медленная БД не
+# задерживала трансляцию штрихов другим участникам.
+_persist_queues: dict[UUID, asyncio.Queue] = {}
+_persist_workers: dict[UUID, asyncio.Task] = {}
+
+
 async def _persist_board_event(board_id: UUID, event: str, payload: dict) -> None:
-    if event == "stroke_live":
-        return
     async with _board_locks[board_id]:
         async with async_session() as db:
             board = await db.get(Board, board_id)
@@ -93,6 +97,31 @@ async def _persist_board_event(board_id: UUID, event: str, payload: dict) -> Non
             board.data = data
             board.updated_at = datetime.now(timezone.utc)
             await db.commit()
+
+
+async def _persist_worker(board_id: UUID) -> None:
+    queue = _persist_queues[board_id]
+    try:
+        while True:
+            event, payload = await queue.get()
+            try:
+                await _persist_board_event(board_id, event, payload)
+            except Exception as exc:
+                print("--> [BOARD PERSIST ERROR]", exc)
+            finally:
+                queue.task_done()
+    except asyncio.CancelledError:
+        pass
+
+
+def _enqueue_persist(board_id: UUID, event: str, payload: dict) -> None:
+    """Ставит событие в очередь записи (порядок сохраняется)."""
+    queue = _persist_queues.get(board_id)
+    if queue is None:
+        queue = asyncio.Queue()
+        _persist_queues[board_id] = queue
+        _persist_workers[board_id] = asyncio.create_task(_persist_worker(board_id))
+    queue.put_nowait((event, dict(payload)))
 
 
 async def _ensure_access(db: AsyncSession, board: Board, user: User, token: str | None) -> str:
@@ -215,9 +244,12 @@ async def save_board_data(
     if not board:
         raise HTTPException(404, "Доска не найдена")
     await _ensure_access(db, board, current, None)
-    board.data = data.data
-    board.updated_at = datetime.now(timezone.utc)
-    await db.commit()
+    async with _board_locks[board_id]:
+        merged = dict(board.data or {})
+        merged.update(data.data)
+        board.data = merged
+        board.updated_at = datetime.now(timezone.utc)
+        await db.commit()
     return {"ok": True, "updated_at": board.updated_at.isoformat()}
 
 
@@ -276,19 +308,22 @@ async def board_websocket(
     await board_manager.connect(board_id, websocket)
     try:
         await websocket.send_json({"type": "connected", "board_id": str(board_id)})
-        if snapshot:
-            await websocket.send_json({"type": "snapshot", "strokes": snapshot})
+        # Снимок отправляем всегда (даже пустой), чтобы после переподключения
+        # клиент сбросил устаревшие штрихи.
+        await websocket.send_json({"type": "snapshot", "strokes": snapshot})
         while True:
             data = await websocket.receive_json()
             event = data.get("type")
             if event == "ping":
                 await websocket.send_json({"type": "pong"})
-            elif event in ("stroke", "stroke_live", "undo", "clear", "snapshot"):
-                if event != "stroke_live":
-                    await _persist_board_event(board_id, event, data)
+            elif event in ("stroke", "stroke_live", "stroke_cancel", "undo", "clear", "snapshot"):
                 payload_out = dict(data)
                 payload_out["sender"] = str(user_id)
+                # Сначала рассылаем всем — второй участник видит штрих мгновенно,
+                # и только потом (в фоне) сохраняем в БД.
                 await board_manager.broadcast(board_id, payload_out, exclude=websocket)
+                if event not in ("stroke_live", "stroke_cancel"):
+                    _enqueue_persist(board_id, event, data)
     except WebSocketDisconnect:
         pass
     except Exception:
