@@ -27,8 +27,8 @@ export default function Home() {
 
   return (
     <main className="min-h-screen bg-gray-50">
-      <div className="bg-white border-b px-4 py-2 flex justify-between items-center sticky top-0 z-40">
-        <div className="flex gap-4">
+      <div className="bg-white border-b px-3 md:px-4 py-2 flex justify-between items-center sticky top-0 z-40">
+        <div className="flex flex-wrap gap-2 md:gap-4 min-w-0">
           {user && (user as any).streak_days > 0 && (
             <div className="flex items-center gap-1 text-orange-500 font-bold">
               <Flame size={20} className="fill-orange-500" />
@@ -36,9 +36,9 @@ export default function Home() {
             </div>
           )}
           {daysLeft !== null && (
-            <div className="flex items-center gap-1 text-blue-600 font-medium text-sm bg-blue-50 px-2 py-1 rounded-lg">
-              <Target size={16} />
-              <span>До {nearestSubj}: <b>{daysLeft} дн.</b></span>
+            <div className="flex items-center gap-1 text-blue-600 font-medium text-xs sm:text-sm bg-blue-50 px-2 py-1 rounded-lg min-w-0 max-w-full">
+              <Target size={16} className="shrink-0" />
+              <span className="truncate">До {nearestSubj}: <b>{daysLeft} дн.</b></span>
             </div>
           )}
         </div>
