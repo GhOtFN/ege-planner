@@ -20,7 +20,7 @@ from app.chat.schemas import (
     GroupConversationCreate,
 )
 from app.chat.ws import manager
-from app.config import settings
+from app.storage import save_upload
 from app.db import async_session, get_db
 from app.models import (
     ChatAttachment,
@@ -458,14 +458,12 @@ async def upload_file(
     if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "Файл больше 50 МБ")
 
-    upload_dir = Path(settings.upload_dir)
-    upload_dir.mkdir(parents=True, exist_ok=True)
     original_name = file.filename or "file"
-    suffix = Path(original_name).suffix[:16]
+    raw_suffix = Path(original_name).suffix[:16]
+    suffix = "".join(ch for ch in raw_suffix if ch.isalnum() or ch in "._-")
     stored_name = f"{uuid.uuid4().hex}{suffix}"
-    (upload_dir / stored_name).write_bytes(content)
-
     mime = file.content_type or mimetypes.guess_type(original_name)[0] or "application/octet-stream"
+    url = await save_upload(stored_name, content, mime)
     if mime.startswith("image/"):
         kind = "image"
     elif mime.startswith("video/"):
@@ -478,7 +476,7 @@ async def upload_file(
 
     attachment = ChatAttachment(
         uploader_id=current.id,
-        url=f"/uploads/{stored_name}",
+        url=url,
         name=original_name,
         mime=mime,
         size=len(content),
