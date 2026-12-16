@@ -30,6 +30,7 @@ class User(Base):
     weekly_template: Mapped[list | None] = mapped_column(JSON, default=list)
     # Настройки оформления чатов (тема, обои, акцент, размер шрифта и т.д.)
     chat_settings: Mapped[dict | None] = mapped_column(JSON, default=dict)
+    avatar_url: Mapped[str | None] = mapped_column(String, nullable=True)
     
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=func.now())
     __table_args__ = (CheckConstraint("role IN ('user','admin','superadmin')"),)
