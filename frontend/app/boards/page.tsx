@@ -25,6 +25,8 @@ export default function BoardsPage() {
   const [code, setCode] = useState("");
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
+  const [deleteTarget, setDeleteTarget] = useState<Board | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const showToast = (text: string) => {
     setToast(text);
@@ -74,10 +76,19 @@ export default function BoardsPage() {
     }
   };
 
-  const deleteBoard = async (board: Board) => {
-    if (!confirm(`Удалить доску «${board.title}»?`)) return;
-    const res = await apiFetch(`/boards/${board.id}`, { method: "DELETE" });
-    if (res.ok) loadBoards();
+  const deleteBoard = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    const res = await apiFetch(`/boards/${deleteTarget.id}`, { method: "DELETE" });
+    setDeleting(false);
+    setDeleteTarget(null);
+    if (res.ok) {
+      showToast("Доска удалена");
+      loadBoards();
+    } else {
+      const data = await res.json().catch(() => ({}));
+      showToast(data.detail || "Не удалось удалить доску");
+    }
   };
 
   const copyLink = async (board: Board) => {
@@ -157,7 +168,7 @@ export default function BoardsPage() {
                     <Copy size={16} />
                   </button>
                   {board.is_owner && (
-                    <button onClick={() => deleteBoard(board)} className="p-2 border rounded-xl text-red-500 hover:bg-red-50" title="Удалить">
+                    <button onClick={() => setDeleteTarget(board)} className="p-2 border rounded-xl text-red-500 hover:bg-red-50" title="Удалить">
                       <Trash2 size={16} />
                     </button>
                   )}
@@ -167,6 +178,25 @@ export default function BoardsPage() {
           </div>
         )}
       </div>
+
+      {deleteTarget && (
+        <div className="fixed inset-0 z-[120] bg-black/50 flex items-center justify-center p-4" onClick={() => !deleting && setDeleteTarget(null)}>
+          <div className="bg-white rounded-2xl p-5 w-full max-w-sm shadow-2xl" onClick={(event) => event.stopPropagation()}>
+            <h3 className="font-bold text-lg text-gray-800 mb-1">Удалить доску?</h3>
+            <p className="text-sm text-gray-500 mb-4">
+              Доска «{deleteTarget.title}» и всё, что на ней нарисовано, будут удалены без возможности восстановления.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setDeleteTarget(null)} disabled={deleting} className="px-4 py-2 rounded-xl border text-sm text-gray-700 hover:bg-gray-50 disabled:opacity-50">
+                Отмена
+              </button>
+              <button onClick={deleteBoard} disabled={deleting} className="px-4 py-2 rounded-xl bg-red-600 text-white text-sm font-medium hover:bg-red-700 disabled:opacity-50">
+                {deleting ? "Удаляем…" : "Удалить"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {createOpen && (
         <div className="fixed inset-0 z-[100] bg-black/50 flex items-center justify-center p-4" onClick={() => setCreateOpen(false)}>
