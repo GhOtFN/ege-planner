@@ -65,6 +65,8 @@ MIGRATIONS = [
     "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS end_notified_at TIMESTAMP WITH TIME ZONE",
     # Настройки оформления чатов.
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS chat_settings JSON",
+    # Аватарка пользователя (отображается в чатах и списке чатов).
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url VARCHAR",
 ]
 
 
