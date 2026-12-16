@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   ArrowLeft, Check, ChevronLeft, Download, FileText, Image as ImageIcon,
-  Loader2, MessageCircle, Moon, Palette, Paperclip, Pencil, Plus, RotateCcw,
+  Loader2, MessageCircle, Moon, Palette, Paperclip, Pencil, Plus,
   Search, Send, Settings, Square, Sun, SwitchCamera, Users, Video, X,
 } from "lucide-react";
 import { API_URL, apiFetch, getAccessToken, refreshAccessToken } from "../lib/api";
@@ -170,9 +170,8 @@ export default function ChatPage() {
   const [toast, setToast] = useState<{ text: string; type: "success" | "error" } | null>(null);
 
   const [circleOpen, setCircleOpen] = useState(false);
-  const [circlePhase, setCirclePhase] = useState<"starting" | "recording" | "preview" | "uploading">("starting");
+  const [circlePhase, setCirclePhase] = useState<"starting" | "ready" | "recording" | "uploading">("starting");
   const [circleSeconds, setCircleSeconds] = useState(0);
-  const [circlePreview, setCirclePreview] = useState<string | null>(null);
   const [circleStream, setCircleStream] = useState<MediaStream | null>(null);
   const [circleFacing, setCircleFacing] = useState<"user" | "environment">("user");
 
@@ -193,9 +192,11 @@ export default function ChatPage() {
   const circleStreamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
-  const circleBlobRef = useRef<Blob | null>(null);
   const circleTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const circleSecondsRef = useRef(0);
+  const circleFacingRef = useRef<"user" | "environment">("user");
+
+  useEffect(() => { circleFacingRef.current = circleFacing; }, [circleFacing]);
 
   const showToast = (text: string, type: "success" | "error" = "success") => {
     setToast({ text, type });
@@ -483,8 +484,9 @@ export default function ChatPage() {
   const activeConversation = conversations.find((c) => c.id === activeId) || null;
 
   const submitMessage = async (content: string, attachmentIds: string[]) => {
-    if (!activeId) return null;
-    const res = await apiFetch(`/chat/conversations/${activeId}/messages`, {
+    const conversationId = activeIdRef.current;
+    if (!conversationId) return null;
+    const res = await apiFetch(`/chat/conversations/${conversationId}/messages`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ content, attachment_ids: attachmentIds }),
@@ -530,11 +532,38 @@ export default function ChatPage() {
     circleTimerRef.current = null;
   };
 
-  const finishRecording = () => {
+  const finishCircleRecording = () => {
     const recorder = recorderRef.current;
-    if (!recorder || recorder.state === "inactive") return;
+    if (!recorder || recorder.state !== "recording") return;
     stopCircleTimer();
     try { recorder.stop(); } catch {}
+  };
+
+  const uploadCircle = async (blob: Blob) => {
+    const facing = circleFacingRef.current;
+    setCirclePhase("uploading");
+    try {
+      const ext = blob.type.includes("mp4") ? "mp4" : "webm";
+      const file = new File([blob], `video-note-${Date.now()}.${ext}`, { type: blob.type || "video/webm" });
+      const form = new FormData();
+      form.append("file", file);
+      form.append("as_note", "true");
+      const res = await apiFetch("/chat/upload", { method: "POST", body: form });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        showToast(data.detail || "Не удалось отправить кружок", "error");
+        setCirclePhase("ready");
+        startCircleCamera(facing);
+        return;
+      }
+      const attachment: Attachment = await res.json();
+      closeCircle();
+      await submitMessage("", [attachment.id]);
+    } catch {
+      showToast("Не удалось отправить кружок", "error");
+      setCirclePhase("ready");
+      startCircleCamera(facing);
+    }
   };
 
   const startCircleCamera = async (facing: "user" | "environment" = circleFacing) => {
@@ -545,11 +574,16 @@ export default function ChatPage() {
     }
     stopCircleTracks();
     stopCircleTimer();
+    const previous = recorderRef.current;
+    recorderRef.current = null;
+    if (previous && previous.state !== "inactive") {
+      previous.ondataavailable = null;
+      previous.onstop = null;
+      try { previous.stop(); } catch {}
+    }
     chunksRef.current = [];
-    circleBlobRef.current = null;
-    setCirclePreview((prev) => { if (prev) URL.revokeObjectURL(prev); return null; });
-    setCircleSeconds(0);
     circleSecondsRef.current = 0;
+    setCircleSeconds(0);
     setCirclePhase("starting");
 
     try {
@@ -571,28 +605,19 @@ export default function ChatPage() {
       };
       recorder.onstop = () => {
         stopCircleTracks();
+        stopCircleTimer();
         const type = recorder.mimeType || "video/webm";
         const blob = new Blob(chunksRef.current, { type });
         chunksRef.current = [];
         if (!blob.size) {
-          setCirclePhase("starting");
+          setCirclePhase("ready");
           showToast("Не удалось записать видео", "error");
           return;
         }
-        circleBlobRef.current = blob;
-        setCirclePreview((prev) => {
-          if (prev) URL.revokeObjectURL(prev);
-          return URL.createObjectURL(blob);
-        });
-        setCirclePhase("preview");
+        // Как в Telegram: остановили запись — кружок сразу отправляется.
+        void uploadCircle(blob);
       };
-      recorder.start(300);
-      setCirclePhase("recording");
-      circleTimerRef.current = setInterval(() => {
-        circleSecondsRef.current += 1;
-        setCircleSeconds(circleSecondsRef.current);
-        if (circleSecondsRef.current >= 60) finishRecording();
-      }, 1000);
+      setCirclePhase("ready");
     } catch (error: any) {
       stopCircleTracks();
       stopCircleTimer();
@@ -601,6 +626,27 @@ export default function ChatPage() {
       const denied = error?.name === "NotAllowedError" || error?.name === "SecurityError";
       showToast(denied ? "Разрешите доступ к камере и микрофону" : "Не удалось включить камеру", "error");
     }
+  };
+
+  const startCircleRecording = () => {
+    const recorder = recorderRef.current;
+    if (!recorder || recorder.state !== "inactive" || circlePhase !== "ready") return;
+    chunksRef.current = [];
+    circleSecondsRef.current = 0;
+    setCircleSeconds(0);
+    stopCircleTimer();
+    try {
+      recorder.start(250);
+    } catch {
+      showToast("Не удалось начать запись", "error");
+      return;
+    }
+    setCirclePhase("recording");
+    circleTimerRef.current = setInterval(() => {
+      circleSecondsRef.current += 1;
+      setCircleSeconds(circleSecondsRef.current);
+      if (circleSecondsRef.current >= 60) finishCircleRecording();
+    }, 1000);
   };
 
   const closeCircle = () => {
@@ -613,8 +659,6 @@ export default function ChatPage() {
       try { recorder.stop(); } catch {}
     }
     stopCircleTracks();
-    setCirclePreview((prev) => { if (prev) URL.revokeObjectURL(prev); return null; });
-    circleBlobRef.current = null;
     chunksRef.current = [];
     circleSecondsRef.current = 0;
     setCircleSeconds(0);
@@ -623,48 +667,17 @@ export default function ChatPage() {
   };
 
   const openCircle = () => {
-    if (!activeId) return;
+    if (!activeIdRef.current) return;
     setCircleOpen(true);
-    startCircleCamera(circleFacing);
+    startCircleCamera(circleFacingRef.current);
   };
 
   const flipCircleCamera = () => {
-    const next = circleFacing === "user" ? "environment" : "user";
+    if (circlePhase !== "ready") return;
+    const next = circleFacingRef.current === "user" ? "environment" : "user";
     setCircleFacing(next);
-    const recorder = recorderRef.current;
-    recorderRef.current = null;
-    if (recorder && recorder.state !== "inactive") {
-      recorder.ondataavailable = null;
-      recorder.onstop = null;
-      try { recorder.stop(); } catch {}
-    }
+    circleFacingRef.current = next;
     startCircleCamera(next);
-  };
-
-  const sendCircle = async () => {
-    const blob = circleBlobRef.current;
-    if (!blob) return;
-    setCirclePhase("uploading");
-    try {
-      const ext = blob.type.includes("mp4") ? "mp4" : "webm";
-      const file = new File([blob], `video-note-${Date.now()}.${ext}`, { type: blob.type || "video/webm" });
-      const form = new FormData();
-      form.append("file", file);
-      form.append("as_note", "true");
-      const res = await apiFetch("/chat/upload", { method: "POST", body: form });
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        showToast(data.detail || "Не удалось отправить кружок", "error");
-        setCirclePhase("preview");
-        return;
-      }
-      const attachment: Attachment = await res.json();
-      closeCircle();
-      await submitMessage("", [attachment.id]);
-    } catch {
-      showToast("Не удалось отправить кружок", "error");
-      setCirclePhase("preview");
-    }
   };
 
   const saveEdit = async (messageId: string) => {
@@ -969,11 +982,15 @@ export default function ChatPage() {
 
               {messages.map((message, index) => {
                 const own = message.sender.id === user?.id;
+                const onlyNote = !message.content
+                  && message.attachments.length === 1
+                  && message.attachments[0].kind === "video_note"
+                  && editingId !== message.id;
                 const showSender = activeConversation.type === "group" && !own &&
                   (index === 0 || messages[index - 1].sender.id !== message.sender.id);
                 return (
                   <div key={message.id} className={`flex mb-2 ${own ? "justify-end" : "justify-start"}`}>
-                    <div className={`max-w-[86%] md:max-w-[70%] rounded-2xl px-3.5 py-2 shadow-sm ${own ? "rounded-br-md" : "rounded-bl-md"}`} style={{ background: own ? ownBubble : otherBubble, color: own ? "#fff" : (isDark ? "#e5e7eb" : "#0f172a") }}>
+                    <div className={`max-w-[86%] md:max-w-[70%] rounded-2xl ${onlyNote ? "px-1 py-1" : "px-3.5 py-2 shadow-sm"} ${own ? "rounded-br-md" : "rounded-bl-md"}`} style={{ background: onlyNote ? "transparent" : own ? ownBubble : otherBubble, color: onlyNote ? (isDark ? "#e5e7eb" : "#374151") : own ? "#fff" : (isDark ? "#e5e7eb" : "#0f172a") }}>
                       {showSender && (
                         <div className="text-xs font-semibold mb-1" style={{ color: settings.accent }}>
                           {displayName(message.sender)}
@@ -992,10 +1009,10 @@ export default function ChatPage() {
                               />
                             </button>
                           ) : attachment.kind === "video_note" ? (
-                            <button onClick={() => setViewer(attachment)} className="relative block my-1">
+                            <button onClick={() => setViewer(attachment)} className="relative block" title="Открыть видеокружок">
                               <video
                                 src={fileUrl(attachment.url)}
-                                className="w-40 h-40 md:w-44 md:h-44 rounded-full object-cover bg-black ring-2 ring-black/10"
+                                className="w-40 h-40 md:w-48 md:h-48 rounded-full object-cover bg-black ring-2 ring-black/10 pointer-events-none"
                                 autoPlay
                                 muted
                                 loop
@@ -1331,88 +1348,89 @@ export default function ChatPage() {
       {circleOpen && (
         <div className="fixed inset-0 z-[255] bg-black/90 flex flex-col items-center justify-center p-4">
           <div className="relative w-64 h-64 md:w-72 md:h-72 rounded-full overflow-hidden bg-black ring-4 ring-white/15 shadow-2xl">
-            {circlePhase === "preview" || circlePhase === "uploading" ? (
-              circlePreview ? (
-                <video src={circlePreview} autoPlay loop muted playsInline className="w-full h-full object-cover" />
-              ) : null
-            ) : (
-              <video
-                ref={circleVideoRef}
-                muted
-                autoPlay
-                playsInline
-                className="w-full h-full object-cover"
-                style={circleFacing === "user" ? { transform: "scaleX(-1)" } : undefined}
-              />
-            )}
-            {circlePhase === "starting" && (
+            <video
+              ref={circleVideoRef}
+              muted
+              autoPlay
+              playsInline
+              className={`w-full h-full object-cover ${circlePhase === "uploading" ? "opacity-60" : ""}`}
+              style={circleFacing === "user" ? { transform: "scaleX(-1)" } : undefined}
+            />
+            {(circlePhase === "starting" || circlePhase === "uploading") && (
               <div className="absolute inset-0 flex items-center justify-center text-white/80">
                 <Loader2 className="animate-spin" size={28} />
               </div>
             )}
             {circlePhase === "recording" && (
-              <div className="absolute top-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 bg-black/60 text-white text-xs px-2.5 py-1 rounded-full">
+              <div className="absolute top-4 left-1/2 -translate-x-1/2 flex items-center gap-1.5 bg-black/60 text-white text-xs px-2.5 py-1 rounded-full">
                 <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
                 {formatDuration(circleSeconds)} / 1:00
               </div>
             )}
           </div>
 
-          <div className="w-64 md:w-72 mt-3">
-            <div className="h-1 rounded-full bg-white/20 overflow-hidden">
-              <div className="h-full bg-red-500 transition-all" style={{ width: `${Math.min(100, (circleSeconds / 60) * 100)}%` }} />
-            </div>
-            <p className="text-center text-xs text-white/70 mt-2">
-              {circlePhase === "starting"
-                ? "Включаем камеру…"
+          <p className="text-center text-sm text-white/80 mt-4 max-w-xs">
+            {circlePhase === "starting"
+              ? "Включаем камеру…"
+              : circlePhase === "ready"
+                ? "Нажмите, чтобы записать кружок"
                 : circlePhase === "recording"
-                  ? "Говорите — до 60 секунд"
-                  : circlePhase === "uploading"
-                    ? "Отправляем кружок…"
-                    : "Кружок готов"}
-            </p>
-          </div>
+                  ? "Нажмите ещё раз — кружок сразу отправится"
+                  : "Отправляем кружок…"}
+          </p>
 
-          <div className="flex items-center gap-5 mt-5">
-            {(circlePhase === "recording" || circlePhase === "starting") ? (
-              <>
-                <button onClick={closeCircle} className="w-12 h-12 rounded-full bg-white/15 text-white flex items-center justify-center" title="Отмена">
-                  <X size={22} />
-                </button>
+          <div className="flex items-center justify-center gap-7 mt-3">
+            <button
+              onClick={closeCircle}
+              disabled={circlePhase === "uploading"}
+              className="w-12 h-12 rounded-full bg-white/15 text-white flex items-center justify-center disabled:opacity-30"
+              title="Закрыть"
+            >
+              <X size={22} />
+            </button>
+
+            <div className="relative w-20 h-20 flex items-center justify-center">
+              <svg className="absolute inset-0 -rotate-90" viewBox="0 0 80 80">
+                <circle cx="40" cy="40" r="37" fill="none" stroke="rgba(255,255,255,0.22)" strokeWidth="3" />
+                <circle
+                  cx="40"
+                  cy="40"
+                  r="37"
+                  fill="none"
+                  stroke="#ef4444"
+                  strokeWidth="3"
+                  strokeLinecap="round"
+                  strokeDasharray={2 * Math.PI * 37}
+                  strokeDashoffset={2 * Math.PI * 37 * (1 - (circlePhase === "recording" ? Math.min(1, circleSeconds / 60) : 0))}
+                  className="transition-all duration-300"
+                />
+              </svg>
+              {circlePhase === "uploading" ? (
+                <div className="w-16 h-16 rounded-full bg-white/15 text-white flex items-center justify-center">
+                  <Loader2 className="animate-spin" size={26} />
+                </div>
+              ) : (
                 <button
-                  onClick={finishRecording}
-                  disabled={circlePhase !== "recording"}
-                  className="w-16 h-16 rounded-full bg-white text-gray-900 flex items-center justify-center disabled:opacity-40"
-                  title="Остановить"
+                  onClick={circlePhase === "recording" ? finishCircleRecording : startCircleRecording}
+                  disabled={circlePhase !== "ready" && circlePhase !== "recording"}
+                  className="w-16 h-16 rounded-full bg-white text-gray-900 flex items-center justify-center shadow-lg disabled:opacity-40 active:scale-95 transition-transform"
+                  title={circlePhase === "recording" ? "Остановить и отправить" : "Начать запись"}
                 >
-                  <Square size={24} fill="currentColor" />
+                  {circlePhase === "recording"
+                    ? <Square size={24} fill="#ef4444" className="text-red-500" />
+                    : <span className="w-7 h-7 rounded-full bg-red-500" />}
                 </button>
-                <button onClick={flipCircleCamera} className="w-12 h-12 rounded-full bg-white/15 text-white flex items-center justify-center" title="Сменить камеру">
-                  <SwitchCamera size={22} />
-                </button>
-              </>
-            ) : circlePhase === "uploading" ? (
-              <div className="h-16 flex items-center justify-center text-white">
-                <Loader2 size={30} className="animate-spin" />
-              </div>
-            ) : (
-              <>
-                <button onClick={closeCircle} className="w-12 h-12 rounded-full bg-white/15 text-white flex items-center justify-center" title="Отмена">
-                  <X size={22} />
-                </button>
-                <button
-                  onClick={sendCircle}
-                  className="w-16 h-16 rounded-full text-white flex items-center justify-center shadow-lg"
-                  style={{ background: settings.accent }}
-                  title="Отправить кружок"
-                >
-                  <Send size={26} />
-                </button>
-                <button onClick={() => startCircleCamera(circleFacing)} className="w-12 h-12 rounded-full bg-white/15 text-white flex items-center justify-center" title="Переснять">
-                  <RotateCcw size={22} />
-                </button>
-              </>
-            )}
+              )}
+            </div>
+
+            <button
+              onClick={flipCircleCamera}
+              disabled={circlePhase !== "ready"}
+              className="w-12 h-12 rounded-full bg-white/15 text-white flex items-center justify-center disabled:opacity-30"
+              title="Сменить камеру"
+            >
+              <SwitchCamera size={22} />
+            </button>
           </div>
         </div>
       )}
@@ -1433,13 +1451,14 @@ export default function ChatPage() {
               <img src={fileUrl(viewer.url)} alt={viewer.name} className="max-h-[80vh] object-contain rounded-xl" />
             ) : viewer.kind === "video" || viewer.kind === "video_note" ? (
               <video
+                key={viewer.id}
                 src={fileUrl(viewer.url)}
                 controls
                 autoPlay
                 loop
                 playsInline
-                className={`bg-black ${viewer.kind === "video_note" ? "aspect-square rounded-full object-cover" : "max-h-[80vh] w-full rounded-xl"}`}
-                style={viewer.kind === "video_note" ? { width: "min(80vw, 520px)" } : undefined}
+                className={`mx-auto bg-black ${viewer.kind === "video_note" ? "aspect-square rounded-full object-cover" : "max-h-[80vh] w-full rounded-xl"}`}
+                style={viewer.kind === "video_note" ? { width: "min(80vw, 62vh, 520px)" } : undefined}
               />
             ) : viewer.kind === "pdf" ? (
               <iframe src={fileUrl(viewer.url)} title={viewer.name} className="w-full h-[80vh] rounded-xl bg-white" />
