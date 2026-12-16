@@ -2,8 +2,40 @@
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "../providers/AuthProvider";
-import { Shield, LogIn, ShieldAlert, ShieldCheck, Users, Activity, MessageCircle, MessagesSquare, Send, Bell, X, Globe2, MonitorSmartphone, KeyRound, Pencil } from "lucide-react";
+import { Shield, LogIn, ShieldAlert, ShieldCheck, Users, Activity, MessageCircle, MessagesSquare, Send, Bell, X, Globe2, MonitorSmartphone, KeyRound, Pencil, ArrowUp, ArrowDown } from "lucide-react";
 import { apiFetch } from "../lib/api";
+
+
+type LogSortKey = "created_at" | "actor" | "action" | "ip" | "device";
+type ReqSortKey = "created_at" | "user" | "request" | "ip" | "device";
+type SortState<K extends string> = { key: K; dir: "asc" | "desc" };
+
+function logSortValue(log: any, key: LogSortKey): string | number {
+  if (key === "created_at") return log.created_at ? Date.parse(log.created_at) : 0;
+  if (key === "actor") return `${log.actor_email || ""} ${log.effective_email || ""}`.toLowerCase();
+  if (key === "action") return `${log.action || ""} ${log.method || ""} ${log.path || ""} ${log.status_code || ""}`.toLowerCase();
+  if (key === "ip") return `${log.ip_address || ""} ${log.country || ""} ${log.city || ""}`.toLowerCase();
+  return `${log.browser || ""} ${log.os || ""} ${log.device_type || ""} ${log.device_name || ""}`.toLowerCase();
+}
+
+function reqSortValue(log: any, key: ReqSortKey): string | number {
+  if (key === "created_at") return log.created_at ? Date.parse(log.created_at) : 0;
+  if (key === "user") return String(log.user || "").toLowerCase();
+  if (key === "request") return `${log.method || ""} ${log.path || ""} ${log.status_code || ""}`.toLowerCase();
+  if (key === "ip") return `${log.ip_address || ""} ${log.country || ""} ${log.city || ""}`.toLowerCase();
+  return `${log.browser || ""} ${log.os || ""} ${log.device_type || ""} ${log.device_name || ""}`.toLowerCase();
+}
+
+function SortTh({ label, active, dir, onClick }: { label: string; active: boolean; dir: "asc" | "desc"; onClick: () => void }) {
+  return (
+    <th className="p-3 md:p-4 font-medium text-gray-600 whitespace-nowrap">
+      <button type="button" onClick={onClick} className={`inline-flex items-center gap-1 hover:text-blue-600 ${active ? "text-blue-600 font-semibold" : ""}`} title="Сортировать">
+        {label}
+        {active ? (dir === "asc" ? <ArrowUp size={13} /> : <ArrowDown size={13} />) : <span className="text-gray-300">↕</span>}
+      </button>
+    </th>
+  );
+}
 
 export default function AdminPage() {
   const { user } = useAuth();
@@ -13,6 +45,29 @@ export default function AdminPage() {
   const [logs, setLogs] = useState<any[]>([]);
   const [requestLogs, setRequestLogs] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [logSort, setLogSort] = useState<SortState<LogSortKey>>({ key: "created_at", dir: "desc" });
+  const [reqSort, setReqSort] = useState<SortState<ReqSortKey>>({ key: "created_at", dir: "desc" });
+
+  const toggleLogSort = (key: LogSortKey) => {
+    setLogSort((prev) => (prev.key === key ? { key, dir: prev.dir === "asc" ? "desc" : "asc" } : { key, dir: key === "created_at" ? "desc" : "asc" }));
+  };
+  const toggleReqSort = (key: ReqSortKey) => {
+    setReqSort((prev) => (prev.key === key ? { key, dir: prev.dir === "asc" ? "desc" : "asc" } : { key, dir: key === "created_at" ? "desc" : "asc" }));
+  };
+
+  const sortedLogs = [...logs].sort((a, b) => {
+    const av = logSortValue(a, logSort.key);
+    const bv = logSortValue(b, logSort.key);
+    const cmp = typeof av === "number" && typeof bv === "number" ? av - bv : String(av).localeCompare(String(bv), "ru");
+    return logSort.dir === "asc" ? cmp : -cmp;
+  });
+
+  const sortedRequestLogs = [...requestLogs].sort((a, b) => {
+    const av = reqSortValue(a, reqSort.key);
+    const bv = reqSortValue(b, reqSort.key);
+    const cmp = typeof av === "number" && typeof bv === "number" ? av - bv : String(av).localeCompare(String(bv), "ru");
+    return reqSort.dir === "asc" ? cmp : -cmp;
+  });
 
   // Модалка действий
   const [actionModal, setActionModal] = useState<{ type: "impersonate" | "grant" | "revoke"; userId: string; email: string } | null>(null);
@@ -225,13 +280,13 @@ export default function AdminPage() {
         </div>
       )}
 
-      <div className="flex justify-between items-center mb-6">
-        <h1 className="text-2xl font-bold flex items-center gap-2"><Shield /> Админ-панель</h1>
-        <button onClick={() => window.location.href = "/"} className="text-blue-600 hover:underline">← На главную</button>
+      <div className="flex flex-wrap justify-between items-center gap-2 mb-4 md:mb-6">
+        <h1 className="text-xl md:text-2xl font-bold flex items-center gap-2"><Shield /> Админ-панель</h1>
+        <button onClick={() => window.location.href = "/"} className="text-sm md:text-base text-blue-600 hover:underline whitespace-nowrap">← На главную</button>
       </div>
 
       {/* Табы */}
-      <div className="flex gap-4 mb-6 border-b">
+      <div className="flex gap-2 md:gap-4 mb-4 md:mb-6 border-b overflow-x-auto scrollbar-hide">
         <button onClick={() => setTab("users")} className={`pb-2 px-2 flex items-center gap-2 font-medium ${tab === "users" ? "border-b-2 border-blue-600 text-blue-600" : "text-gray-500"}`}>
           <Users size={18} /> Пользователи
         </button>
@@ -258,8 +313,8 @@ export default function AdminPage() {
       </div>
 
       {tab === "users" && (
-        <div className="bg-white rounded-xl shadow overflow-hidden">
-          <table className="w-full text-left">
+        <div className="bg-white rounded-xl shadow overflow-x-auto">
+          <table className="w-full text-left min-w-[560px]">
             <thead className="bg-gray-50 border-b">
               <tr>
                 <th className="p-4 font-medium text-gray-600">Пользователь</th>
@@ -315,19 +370,23 @@ export default function AdminPage() {
       )}
 
       {tab === "logs" && (
-        <div className="bg-white rounded-xl shadow overflow-hidden">
-          <table className="w-full text-left text-sm">
+        <div className="bg-white rounded-xl shadow overflow-x-auto">
+          <div className="px-3 md:px-4 py-2 text-[11px] text-gray-400 border-b bg-gray-50/50 whitespace-nowrap">Нажмите на заголовок столбца, чтобы отсортировать журнал. Записей: {logs.length}</div>
+          <table className="w-full text-left text-sm min-w-[820px]">
             <thead className="bg-gray-50 border-b">
               <tr>
-                <th className="p-4 font-medium text-gray-600">Время</th>
-                <th className="p-4 font-medium text-gray-600">Кто</th>
-                <th className="p-4 font-medium text-gray-600">Действие</th>
-                <th className="p-4 font-medium text-gray-600">IP и гео</th>
-                <th className="p-4 font-medium text-gray-600">Устройство</th>
+                <SortTh label="Время" active={logSort.key === "created_at"} dir={logSort.dir} onClick={() => toggleLogSort("created_at")} />
+                <SortTh label="Кто" active={logSort.key === "actor"} dir={logSort.dir} onClick={() => toggleLogSort("actor")} />
+                <SortTh label="Действие" active={logSort.key === "action"} dir={logSort.dir} onClick={() => toggleLogSort("action")} />
+                <SortTh label="IP и гео" active={logSort.key === "ip"} dir={logSort.dir} onClick={() => toggleLogSort("ip")} />
+                <SortTh label="Устройство" active={logSort.key === "device"} dir={logSort.dir} onClick={() => toggleLogSort("device")} />
               </tr>
             </thead>
             <tbody>
-              {logs.map(log => (
+              {sortedLogs.length === 0 && (
+                <tr><td colSpan={5} className="p-8 text-center text-gray-400">Записей пока нет</td></tr>
+              )}
+              {sortedLogs.map(log => (
                 <tr key={log.id} className="border-b last:border-0 hover:bg-gray-50">
                   <td className="p-4 whitespace-nowrap">{new Date(log.created_at).toLocaleString("ru-RU")}</td>
                   <td className="p-4">
@@ -368,21 +427,22 @@ export default function AdminPage() {
 
       {tab === "requests" && (
         <div className="bg-white rounded-xl shadow overflow-x-auto">
+          <div className="px-3 md:px-4 py-2 text-[11px] text-gray-400 border-b bg-gray-50/50 whitespace-nowrap">Нажмите на заголовок столбца, чтобы отсортировать запросы. Записей: {requestLogs.length}</div>
           <table className="w-full text-left text-sm min-w-[900px]">
             <thead className="bg-gray-50 border-b">
               <tr>
-                <th className="p-4 font-medium text-gray-600">Время</th>
-                <th className="p-4 font-medium text-gray-600">Кто</th>
-                <th className="p-4 font-medium text-gray-600">Запрос</th>
-                <th className="p-4 font-medium text-gray-600">IP и гео</th>
-                <th className="p-4 font-medium text-gray-600">Устройство</th>
+                <SortTh label="Время" active={reqSort.key === "created_at"} dir={reqSort.dir} onClick={() => toggleReqSort("created_at")} />
+                <SortTh label="Кто" active={reqSort.key === "user"} dir={reqSort.dir} onClick={() => toggleReqSort("user")} />
+                <SortTh label="Запрос" active={reqSort.key === "request"} dir={reqSort.dir} onClick={() => toggleReqSort("request")} />
+                <SortTh label="IP и гео" active={reqSort.key === "ip"} dir={reqSort.dir} onClick={() => toggleReqSort("ip")} />
+                <SortTh label="Устройство" active={reqSort.key === "device"} dir={reqSort.dir} onClick={() => toggleReqSort("device")} />
               </tr>
             </thead>
             <tbody>
-              {requestLogs.length === 0 && (
+              {sortedRequestLogs.length === 0 && (
                 <tr><td colSpan={5} className="p-8 text-center text-gray-400">Записей пока нет</td></tr>
               )}
-              {requestLogs.map(log => (
+              {sortedRequestLogs.map(log => (
                 <tr key={log.id} className="border-b last:border-0 hover:bg-gray-50">
                   <td className="p-4 whitespace-nowrap text-xs text-gray-500">{new Date(log.created_at).toLocaleString("ru-RU")}</td>
                   <td className="p-4 text-xs font-medium text-gray-700">{log.user}</td>
