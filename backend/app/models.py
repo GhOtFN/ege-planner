@@ -2,7 +2,8 @@ import uuid
 from datetime import datetime, date
 from sqlalchemy import (
     String, Boolean, Integer, SmallInteger, Text, TIMESTAMP, 
-    ForeignKey, CheckConstraint, func, UUID, JSON, Date, Index, Float, UniqueConstraint
+    ForeignKey, CheckConstraint, func, UUID, JSON, Date, Index, Float, UniqueConstraint,
+    LargeBinary,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -257,6 +258,17 @@ class ChatAttachment(Base):
     __table_args__ = (
         Index("ix_chat_attachments_message", "message_id"),
     )
+
+class UploadedFile(Base):
+    """Содержимое загруженных в чат файлов. Хранится в БД, чтобы файлы
+    переживали перезапуск/редеплой сервиса на Render (эфемерный диск)."""
+    __tablename__ = "uploaded_files"
+    name: Mapped[str] = mapped_column(String(255), primary_key=True)
+    content: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    mime: Mapped[str] = mapped_column(String(255), default="application/octet-stream")
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=func.now())
+
 
 class Board(Base):
     __tablename__ = "boards"
