@@ -1,11 +1,23 @@
 import asyncio
+import mimetypes
 import secrets
 import string
+import uuid
 from collections import defaultdict
 from datetime import datetime, timezone
+from pathlib import Path
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,8 +27,11 @@ from app.auth.jwt import decode_access
 from app.boards.ws import board_manager
 from app.db import async_session, get_db
 from app.models import Board, BoardMember, User
+from app.storage import save_upload
 
 router = APIRouter(prefix="/boards", tags=["boards"])
+
+MAX_BOARD_UPLOAD_BYTES = 20 * 1024 * 1024
 
 
 class BoardCreate(BaseModel):
@@ -36,6 +51,32 @@ def _generate_code() -> str:
     return "".join(secrets.choice(alphabet) for _ in range(6))
 
 
+def _normalize_board_data(data: dict | None) -> dict:
+    """Единый формат доски: объекты (штрихи, фигуры, картинки, текст).
+
+    Старые доски хранили только `strokes` — конвертируем их в объекты на лету,
+    чтобы ничего не потерялось после обновления.
+    """
+    source = dict(data or {})
+    objects: list[dict] = [
+        dict(item) for item in (source.get("objects") or []) if isinstance(item, dict)
+    ]
+    seen = {item.get("id") for item in objects if item.get("id")}
+    for stroke in source.get("strokes") or []:
+        if not isinstance(stroke, dict):
+            continue
+        item = dict(stroke)
+        item.setdefault("type", "stroke")
+        if item.get("id") and item["id"] in seen:
+            continue
+        if item.get("id"):
+            seen.add(item["id"])
+        objects.append(item)
+    result = {key: value for key, value in source.items() if key != "strokes"}
+    result["objects"] = objects
+    return result
+
+
 def _board_dict(board: Board) -> dict:
     return {
         "id": str(board.id),
@@ -43,10 +84,14 @@ def _board_dict(board: Board) -> dict:
         "code": board.code,
         "share_token": board.share_token,
         "owner_id": str(board.owner_id),
-        "data": board.data or {},
+        "data": _normalize_board_data(board.data),
         "created_at": board.created_at.isoformat() if board.created_at else None,
         "updated_at": board.updated_at.isoformat() if board.updated_at else None,
     }
+
+
+def _display_name(user: User) -> str:
+    return user.username or user.email or "Участник"
 
 
 async def _member_role(db: AsyncSession, board_id: UUID, user_id: UUID) -> str | None:
@@ -60,7 +105,7 @@ async def _member_role(db: AsyncSession, board_id: UUID, user_id: UUID) -> str |
     return member.role if member else None
 
 
-# Запись штрихов из WebSocket идёт последовательно, чтобы одновременные
+# Запись объектов из WebSocket идёт последовательно, чтобы одновременные
 # рисующие не затирали изменения друг друга.
 _board_locks: dict[UUID, asyncio.Lock] = defaultdict(asyncio.Lock)
 
@@ -77,23 +122,31 @@ async def _persist_board_event(board_id: UUID, event: str, payload: dict) -> Non
             board = await db.get(Board, board_id)
             if not board:
                 return
-            data = dict(board.data or {})
-            strokes = list(data.get("strokes") or [])
-            if event == "stroke" and payload.get("stroke"):
-                stroke = payload["stroke"]
-                stroke_id = stroke.get("id")
-                if not stroke_id or not any(item.get("id") == stroke_id for item in strokes):
-                    strokes.append(stroke)
-            elif event == "undo":
-                if strokes:
-                    strokes.pop()
+            data = _normalize_board_data(board.data)
+            objects = list(data.get("objects") or [])
+            if event == "object" and payload.get("object"):
+                obj = payload["object"]
+                obj_id = obj.get("id")
+                if not obj_id:
+                    return
+                for index, item in enumerate(objects):
+                    if item.get("id") == obj_id:
+                        objects[index] = obj
+                        break
+                else:
+                    objects.append(obj)
+            elif event == "delete":
+                ids = {str(item) for item in (payload.get("ids") or [])}
+                if not ids:
+                    return
+                objects = [item for item in objects if str(item.get("id")) not in ids]
             elif event == "clear":
-                strokes = []
+                objects = []
             elif event == "snapshot":
-                strokes = list(payload.get("strokes") or [])
+                objects = [item for item in (payload.get("objects") or []) if isinstance(item, dict)]
             else:
                 return
-            data["strokes"] = strokes
+            data["objects"] = objects
             board.data = data
             board.updated_at = datetime.now(timezone.utc)
             await db.commit()
@@ -178,7 +231,7 @@ async def create_board(
         title=title,
         code=code,
         share_token=secrets.token_urlsafe(18),
-        data={},
+        data={"objects": []},
         created_at=datetime.now(timezone.utc),
         updated_at=datetime.now(timezone.utc),
     )
@@ -216,6 +269,34 @@ async def join_board(
     return item
 
 
+@router.post("/upload")
+async def upload_board_image(
+    file: UploadFile = File(...),
+    current: User = Depends(get_current_user),
+):
+    """Картинка/фигура из файла для вставки на доску."""
+    content = await file.read()
+    if len(content) > MAX_BOARD_UPLOAD_BYTES:
+        raise HTTPException(413, "Файл больше 20 МБ")
+    original_name = file.filename or "image"
+    suffix = Path(original_name).suffix.lower()[:16]
+    suffix = "".join(ch for ch in suffix if ch.isalnum() or ch in "._-")
+    mime = file.content_type or mimetypes.guess_type(original_name)[0] or "application/octet-stream"
+    is_svg = mime == "image/svg+xml" or suffix == ".svg"
+    if not (mime.startswith("image/") or is_svg):
+        raise HTTPException(400, "На доску можно вставить только изображение")
+    if is_svg and mime == "application/octet-stream":
+        mime = "image/svg+xml"
+    stored_name = f"{uuid.uuid4().hex}{suffix}"
+    url = await save_upload(stored_name, content, mime)
+    return {
+        "url": url,
+        "name": original_name,
+        "mime": mime,
+        "size": len(content),
+    }
+
+
 @router.get("/{board_id}")
 async def get_board(
     board_id: UUID,
@@ -247,7 +328,7 @@ async def save_board_data(
     async with _board_locks[board_id]:
         merged = dict(board.data or {})
         merged.update(data.data)
-        board.data = merged
+        board.data = _normalize_board_data(merged)
         board.updated_at = datetime.now(timezone.utc)
         await db.commit()
     return {"ok": True, "updated_at": board.updated_at.isoformat()}
@@ -276,7 +357,7 @@ async def board_websocket(
     token: str = Query(...),
     share: str | None = Query(None),
 ):
-    """Рисование в реальном времени: штрихи одного участника сразу видны остальным."""
+    """Доска в реальном времени: объекты, курсоры участников и лазер."""
     payload = decode_access(token)
     if not payload:
         await websocket.close(code=1008)
@@ -303,30 +384,58 @@ async def board_websocket(
             await websocket.close(code=1008)
             return
 
-        snapshot = list((board.data or {}).get("strokes", []))
+        data = _normalize_board_data(board.data)
+        snapshot = list(data.get("objects") or [])
+        name = _display_name(user)
 
-    await board_manager.connect(board_id, websocket)
+    await board_manager.connect(board_id, websocket, str(user_id), name)
     try:
         await websocket.send_json({"type": "connected", "board_id": str(board_id)})
         # Снимок отправляем всегда (даже пустой), чтобы после переподключения
-        # клиент сбросил устаревшие штрихи.
-        await websocket.send_json({"type": "snapshot", "strokes": snapshot})
+        # клиент сбросил устаревшие объекты.
+        await websocket.send_json({
+            "type": "snapshot",
+            "objects": snapshot,
+            "background": data.get("background"),
+        })
+        await websocket.send_json({
+            "type": "presence_list",
+            "users": board_manager.snapshot_presence(board_id),
+        })
         while True:
             data = await websocket.receive_json()
             event = data.get("type")
             if event == "ping":
                 await websocket.send_json({"type": "pong"})
-            elif event in ("stroke", "stroke_live", "stroke_cancel", "undo", "clear", "snapshot"):
+            elif event == "presence":
+                presence = {
+                    "type": "presence",
+                    "user_id": str(user_id),
+                    "name": name,
+                    "x": data.get("x"),
+                    "y": data.get("y"),
+                    "tool": data.get("tool"),
+                    "drawing": bool(data.get("drawing")),
+                    "color": data.get("color"),
+                    "ts": datetime.now(timezone.utc).timestamp(),
+                }
+                board_manager.update_presence(board_id, websocket, presence)
+                await board_manager.broadcast(board_id, presence, exclude=websocket)
+            elif event == "laser":
                 payload_out = dict(data)
                 payload_out["sender"] = str(user_id)
-                # Сначала рассылаем всем — второй участник видит штрих мгновенно,
+                await board_manager.broadcast(board_id, payload_out, exclude=websocket)
+            elif event in ("object", "delete", "clear", "stroke_live", "stroke_cancel", "snapshot"):
+                payload_out = dict(data)
+                payload_out["sender"] = str(user_id)
+                # Сначала рассылаем всем — остальные видят изменение мгновенно,
                 # и только потом (в фоне) сохраняем в БД.
                 await board_manager.broadcast(board_id, payload_out, exclude=websocket)
-                if event not in ("stroke_live", "stroke_cancel"):
+                if event in ("object", "delete", "clear", "snapshot"):
                     _enqueue_persist(board_id, event, data)
     except WebSocketDisconnect:
         pass
     except Exception:
         pass
     finally:
-        board_manager.disconnect(board_id, websocket)
+        await board_manager.disconnect(board_id, websocket)
