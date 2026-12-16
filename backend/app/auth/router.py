@@ -197,6 +197,7 @@ async def me(current: User = Depends(get_current_user)):
         "share_token": current.share_token,
         "timezone": current.timezone,
         "streak_days": current.streak_days,
+        "avatar_url": current.avatar_url,
         "exam_dates": current.exam_dates or {},
         "weekly_template": current.weekly_template or [], # <--- ВОЗВРАЩАЕМ ШАБЛОН
     }
