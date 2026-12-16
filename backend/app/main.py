@@ -2,9 +2,8 @@ import asyncio
 import time
 from contextlib import asynccontextmanager
 from uuid import UUID
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 from sqlalchemy import text, select
 from app.config import settings, APP_START_TIME
@@ -175,9 +174,57 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
-# Файлы из чатов
-Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
-app.mount("/uploads", StaticFiles(directory=settings.upload_dir), name="uploads")
+# Файлы из чатов: отдаём через хранилище (БД / диск / S3), чтобы ссылки
+# `/uploads/...` работали после рестартов и редеплоев на Render.
+from app.storage import load_upload
+
+
+@app.get("/uploads/{stored_name}")
+async def serve_upload(stored_name: str, request: Request):
+    if not stored_name or stored_name != Path(stored_name).name or stored_name in (".", ".."):
+        raise HTTPException(404, "Файл не найден")
+    found = await load_upload(stored_name)
+    if not found:
+        raise HTTPException(404, "Файл не найден")
+    data, mime = found
+    total = len(data)
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=31536000, immutable",
+    }
+
+    range_header = request.headers.get("range")
+    if range_header and range_header.startswith("bytes="):
+        spec = range_header[6:].split(",")[0].strip()
+        start_s, _, end_s = spec.partition("-")
+        try:
+            if start_s == "":
+                length = int(end_s)
+                if length <= 0:
+                    raise ValueError
+                start = max(0, total - length)
+                end = total - 1
+            else:
+                start = int(start_s)
+                end = int(end_s) if end_s else total - 1
+                end = min(end, total - 1)
+            if start < 0 or start >= total or start > end:
+                raise ValueError
+        except (ValueError, TypeError):
+            return Response(
+                status_code=416,
+                headers={"Content-Range": f"bytes */{total}", "Accept-Ranges": "bytes"},
+            )
+        headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+        headers["Content-Length"] = str(end - start + 1)
+        return Response(
+            content=data[start:end + 1],
+            status_code=206,
+            media_type=mime,
+            headers=headers,
+        )
+
+    return Response(content=data, media_type=mime, headers=headers)
 
 app.add_middleware(
     CORSMiddleware,
