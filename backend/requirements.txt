@@ -12,3 +12,5 @@ bcrypt==4.0.1
 python-multipart==0.0.9
 email-validator==2.2.0
 pywebpush==2.0.0
+# S3-совместимое хранилище загрузок (нужно только при UPLOAD_STORAGE=s3)
+boto3>=1.35.0,<2.0.0
