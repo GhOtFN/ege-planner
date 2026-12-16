@@ -36,7 +36,12 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
 
 def _user_dict(user: User) -> dict:
-    return {"id": str(user.id), "username": user.username, "email": user.email}
+    return {
+        "id": str(user.id),
+        "username": user.username,
+        "email": user.email,
+        "avatar_url": user.avatar_url,
+    }
 
 
 def _display_name(user: User) -> str:
@@ -127,6 +132,7 @@ async def _conversation_payload(
             "id": str(user.id),
             "username": user.username,
             "email": user.email,
+            "avatar_url": user.avatar_url,
             "role": membership.role,
         }
         for membership, user in members
@@ -507,7 +513,13 @@ async def search_users(
     query = query.order_by(User.username.asc().nullslast(), User.email.asc().nullslast()).limit(30)
     res = await db.execute(query)
     return [
-        {"id": str(user.id), "username": user.username, "email": user.email, "display": _display_name(user)}
+        {
+            "id": str(user.id),
+            "username": user.username,
+            "email": user.email,
+            "avatar_url": user.avatar_url,
+            "display": _display_name(user),
+        }
         for user in res.scalars().all()
     ]
 
@@ -526,6 +538,29 @@ async def update_chat_settings(
     current.chat_settings = data.settings
     await db.commit()
     return current.chat_settings
+
+
+@router.post("/avatar")
+async def upload_avatar(
+    file: UploadFile = File(...),
+    current: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Загрузка аватарки пользователя для отображения в чатах."""
+    content = await file.read()
+    if len(content) > 5 * 1024 * 1024:
+        raise HTTPException(413, "Аватарка больше 5 МБ")
+    original_name = file.filename or "avatar"
+    suffix = Path(original_name).suffix.lower()[:10]
+    suffix = "".join(ch for ch in suffix if ch.isalnum() or ch in "._-") or ".jpg"
+    mime = file.content_type or mimetypes.guess_type(original_name)[0] or "image/jpeg"
+    if not (mime.startswith("image/") or suffix == ".svg"):
+        raise HTTPException(400, "Аватарка должна быть изображением")
+    stored_name = f"avatar-{current.id.hex}-{uuid.uuid4().hex[:8]}{suffix}"
+    url = await save_upload(stored_name, content, mime)
+    current.avatar_url = url
+    await db.commit()
+    return {"avatar_url": url}
 
 
 @router.websocket("/ws")
