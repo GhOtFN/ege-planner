@@ -9,6 +9,7 @@ export type User = {
   email: string | null; 
   username?: string | null;
   role: string; 
+  avatar_url?: string | null;
   telegram_id: number | null;
   streak_days?: number;
   exam_dates?: Record<string, string>;
