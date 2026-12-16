@@ -19,6 +19,8 @@ export default function TemplatesPage() {
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(true);
   const [savedStatus, setSavedStatus] = useState<"idle" | "saving" | "saved">("idle");
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [resultToast, setResultToast] = useState("");
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -73,9 +75,8 @@ export default function TemplatesPage() {
   };
 
   const clearTemplate = () => {
-    if (confirm("Очистить весь шаблон?")) {
-      updateSlots([]);
-    }
+    setConfirmClearOpen(false);
+    updateSlots([]);
   };
 
   const applyTemplateToCalendar = async () => {
@@ -91,8 +92,10 @@ export default function TemplatesPage() {
     });
     if (res.ok) {
       const data = await res.json();
-      alert(`Готово! Создано занятий: ${data.created}`);
-      router.push("/");
+      setResultToast(`Готово! Создано занятий: ${data.created}`);
+      setSaving(false);
+      setTimeout(() => { router.push("/"); }, 900);
+      return;
     }
     setSaving(false);
   };
@@ -103,15 +106,15 @@ export default function TemplatesPage() {
 
   return (
     <div className="max-w-6xl mx-auto p-4">
-      <div className="flex justify-between items-center mb-4">
+      <div className="flex flex-wrap justify-between items-center gap-2 mb-4">
         <Link href="/settings" className="inline-flex items-center gap-2 text-blue-600 font-medium"><ArrowLeft size={20}/> Назад</Link>
         
-        <div className="flex items-center gap-4">
+        <div className="flex items-center gap-3 md:gap-4">
           {savedStatus === "saving" && <span className="text-sm text-gray-400">Сохранение...</span>}
           {savedStatus === "saved" && <span className="text-sm text-green-600 flex items-center gap-1"><CheckCircle2 size={16}/> Сохранено</span>}
           
           {slots.length > 0 && (
-            <button onClick={clearTemplate} className="text-sm text-red-500 hover:underline flex items-center gap-1">
+            <button onClick={() => setConfirmClearOpen(true)} className="text-sm text-red-500 hover:underline flex items-center gap-1">
               <Trash2 size={14} /> Очистить
             </button>
           )}
@@ -145,6 +148,26 @@ export default function TemplatesPage() {
       <button onClick={applyTemplateToCalendar} disabled={saving || slots.length === 0} className="mt-6 px-6 py-3 bg-blue-600 text-white rounded-xl font-medium disabled:opacity-50 hover:bg-blue-700 transition-colors">
         {saving ? "Создаем..." : `Перенести в календарь на 4 недели (${slots.length} слотов)`}
       </button>
+
+
+      {resultToast && (
+        <div className="fixed top-4 right-4 z-[120] bg-green-600 text-white px-4 py-2.5 rounded-xl shadow-lg text-sm">
+          {resultToast}
+        </div>
+      )}
+
+      {confirmClearOpen && (
+        <div className="fixed inset-0 z-[110] bg-black/50 flex items-center justify-center p-4" onClick={() => setConfirmClearOpen(false)}>
+          <div className="bg-white p-5 rounded-2xl w-full max-w-sm shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <h3 className="font-bold text-lg mb-1">Очистить весь шаблон?</h3>
+            <p className="text-sm text-gray-500 mb-4">Все ячейки шаблона недели будут очищены.</p>
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setConfirmClearOpen(false)} className="px-4 py-2 rounded-xl border text-sm text-gray-700 hover:bg-gray-50">Отмена</button>
+              <button onClick={clearTemplate} className="px-4 py-2 rounded-xl bg-red-600 text-white text-sm font-medium hover:bg-red-700">Очистить</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {modal && (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4 backdrop-blur-sm">
