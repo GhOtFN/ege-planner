@@ -1,7 +1,14 @@
 import "./globals.css";
 import { AuthProvider } from "./providers/AuthProvider";
 import { ImpersonationBanner } from "./components/ImpersonationBanner";
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
+  themeColor: "#2563eb",
+};
 
 export const metadata: Metadata = {
   title: "ЕГЭ-Планер",
