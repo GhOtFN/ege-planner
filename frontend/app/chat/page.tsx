@@ -19,7 +19,7 @@ type Attachment = {
   kind: "image" | "video" | "video_note" | "pdf" | "file";
 };
 
-type ChatUser = { id: string; username?: string | null; email?: string | null; display?: string };
+type ChatUser = { id: string; username?: string | null; email?: string | null; display?: string; avatar_url?: string | null };
 
 type Message = {
   id: string;
@@ -100,17 +100,166 @@ function formatDuration(seconds: number) {
   return `${Math.floor(safe / 60)}:${String(safe % 60).padStart(2, "0")}`;
 }
 
+function isIOSDevice() {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  const iOS = /iPad|iPhone|iPod/.test(ua);
+  const iPadOS = navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1;
+  return iOS || iPadOS;
+}
+
 function pickVideoMime() {
   if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") return "";
-  // MP4 понимают все браузеры, включая Safari; WebM — запасной вариант.
-  const candidates = [
-    "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
-    "video/mp4",
-    "video/webm;codecs=vp9,opus",
-    "video/webm;codecs=vp8,opus",
-    "video/webm",
+  // Safari/iOS надёжно пишет MP4 (H.264/AAC), Android/Chrome — WebM (VP8/VP9 + Opus).
+  const candidates = isIOSDevice()
+    ? [
+        "video/mp4",
+        "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+        "video/mp4;codecs=avc1.4D401E,mp4a.40.2",
+        "video/webm",
+      ]
+    : [
+        "video/webm;codecs=vp8,opus",
+        "video/webm;codecs=vp9,opus",
+        "video/webm",
+        "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+        "video/mp4",
+      ];
+  for (const type of candidates) {
+    try {
+      if (MediaRecorder.isTypeSupported(type)) return type;
+    } catch {}
+  }
+  return "";
+}
+
+function circleErrorMessage(error: any): string {
+  const name = error?.name || "";
+  if (name === "NotAllowedError" || name === "SecurityError" || name === "PermissionDeniedError") {
+    return "Разрешите доступ к камере и микрофону в настройках браузера";
+  }
+  if (name === "NotFoundError" || name === "DevicesNotFoundError") return "Камера не найдена на этом устройстве";
+  if (name === "NotReadableError" || name === "TrackStartError") return "Камера занята другим приложением — закройте его и попробуйте снова";
+  if (name === "OverconstrainedError" || name === "ConstraintNotSatisfiedError") return "Камера не поддерживает нужный режим съёмки";
+  if (name === "AbortError") return "Камера не успела запуститься — попробуйте ещё раз";
+  return error?.message ? `Не удалось включить камеру: ${error.message}` : "Не удалось включить камеру";
+}
+
+async function requestCircleStream(facing: "user" | "environment"): Promise<MediaStream> {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new Error("getUserMedia недоступен: откройте сайт по HTTPS в современном браузере");
+  }
+  const attempts: MediaStreamConstraints[] = [
+    {
+      video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 640 }, frameRate: { ideal: 30 }, aspectRatio: { ideal: 1 } },
+      audio: { echoCancellation: true, noiseSuppression: true },
+    },
+    {
+      video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 640 } },
+      audio: { echoCancellation: true, noiseSuppression: true },
+    },
+    { video: { facingMode: facing }, audio: false },
+    { video: true, audio: false },
   ];
-  return candidates.find((type) => MediaRecorder.isTypeSupported(type)) || "";
+  let lastError: any = null;
+  for (const constraints of attempts) {
+    try {
+      return await navigator.mediaDevices.getUserMedia(constraints);
+    } catch (error: any) {
+      lastError = error;
+      const name = error?.name || "";
+      // Отказ в разрешении не лечится сменой ограничений — не дёргаем пользователя повторно.
+      if (name === "NotAllowedError" || name === "SecurityError" || name === "PermissionDeniedError") break;
+      if (name === "NotFoundError" && attempts.indexOf(constraints) < 2) {
+        // Нет микрофона или камеры подходящего формата — пробуем следующий вариант.
+        continue;
+      }
+    }
+  }
+  throw lastError || new Error("Camera unavailable");
+}
+
+function adjustColor(hex: string, percent: number) {
+  if (!/^#[0-9a-f]{6}$/i.test(hex)) return hex;
+  const num = parseInt(hex.slice(1), 16);
+  const amt = Math.round(2.55 * percent);
+  const clamp = (v: number) => Math.max(0, Math.min(255, v));
+  const r = clamp((num >> 16) + amt);
+  const g = clamp(((num >> 8) & 0x00ff) + amt);
+  const b = clamp((num & 0x0000ff) + amt);
+  return `#${((1 << 24) + (r << 16) + (g << 8) + b).toString(16).slice(1)}`;
+}
+
+function Avatar({
+  user,
+  name,
+  size = 40,
+  accent,
+  className = "",
+}: {
+  user?: ChatUser | null;
+  name?: string;
+  size?: number;
+  accent: string;
+  className?: string;
+}) {
+  const label = name || displayName(user);
+  const src = user?.avatar_url ? fileUrl(user.avatar_url) : null;
+  if (src) {
+    return (
+      <img
+        src={src}
+        alt={label}
+        width={size}
+        height={size}
+        loading="lazy"
+        className={`rounded-full object-cover shrink-0 shadow-sm ring-2 ring-white/70 ${className}`}
+        style={{ width: size, height: size }}
+      />
+    );
+  }
+  return (
+    <div
+      className={`rounded-full flex items-center justify-center text-white font-semibold shrink-0 shadow-sm ring-2 ring-white/60 ${className}`}
+      style={{
+        width: size,
+        height: size,
+        fontSize: Math.max(11, Math.round(size * 0.4)),
+        background: `linear-gradient(135deg, ${adjustColor(accent, 18)}, ${adjustColor(accent, -22)})`,
+      }}
+    >
+      {label.slice(0, 1).toUpperCase()}
+    </div>
+  );
+}
+
+function ConversationAvatar({
+  conversation,
+  currentUserId,
+  accent,
+  size = 44,
+}: {
+  conversation: Conversation;
+  currentUserId?: string;
+  accent: string;
+  size?: number;
+}) {
+  if (conversation.type === "group") {
+    return (
+      <div
+        className="rounded-full flex items-center justify-center text-white shrink-0 shadow-sm ring-2 ring-white/60"
+        style={{
+          width: size,
+          height: size,
+          background: `linear-gradient(135deg, ${adjustColor(accent, 15)}, #8b5cf6)`,
+        }}
+      >
+        <Users size={Math.round(size * 0.48)} />
+      </div>
+    );
+  }
+  const other = conversation.members?.find((m) => m.id !== currentUserId);
+  return <Avatar user={other} name={conversation.title} size={size} accent={accent} />;
 }
 
 async function compressImage(file: File): Promise<File> {
@@ -141,7 +290,7 @@ async function compressImage(file: File): Promise<File> {
 }
 
 export default function ChatPage() {
-  const { user } = useAuth();
+  const { user, refreshUser } = useAuth();
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -174,6 +323,7 @@ export default function ChatPage() {
   const [circleSeconds, setCircleSeconds] = useState(0);
   const [circleStream, setCircleStream] = useState<MediaStream | null>(null);
   const [circleFacing, setCircleFacing] = useState<"user" | "environment">("user");
+  const [avatarUploading, setAvatarUploading] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -195,6 +345,8 @@ export default function ChatPage() {
   const circleTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const circleSecondsRef = useRef(0);
   const circleFacingRef = useRef<"user" | "environment">("user");
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const circleClosingRef = useRef(false);
 
   useEffect(() => { circleFacingRef.current = circleFacing; }, [circleFacing]);
 
@@ -483,6 +635,34 @@ export default function ChatPage() {
 
   const activeConversation = conversations.find((c) => c.id === activeId) || null;
 
+  const uploadAvatar = async (file: File) => {
+    if (!file.type.startsWith("image/")) {
+      showToast("Выберите изображение", "error");
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      showToast("Аватарка должна быть меньше 5 МБ", "error");
+      return;
+    }
+    setAvatarUploading(true);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      const res = await apiFetch("/chat/avatar", { method: "POST", body: form });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        showToast(data.detail || "Не удалось загрузить аватарку", "error");
+        return;
+      }
+      await refreshUser();
+      showToast("Аватарка обновлена");
+    } catch {
+      showToast("Нет связи с сервером", "error");
+    } finally {
+      setAvatarUploading(false);
+    }
+  };
+
   const submitMessage = async (content: string, attachmentIds: string[]) => {
     const conversationId = activeIdRef.current;
     if (!conversationId) return null;
@@ -543,8 +723,11 @@ export default function ChatPage() {
     const facing = circleFacingRef.current;
     setCirclePhase("uploading");
     try {
-      const ext = blob.type.includes("mp4") ? "mp4" : "webm";
-      const file = new File([blob], `video-note-${Date.now()}.${ext}`, { type: blob.type || "video/webm" });
+      const baseType = (blob.type || "").split(";")[0].trim().toLowerCase();
+      const isMp4 = baseType.includes("mp4");
+      const ext = isMp4 ? "mp4" : "webm";
+      const mime = baseType.startsWith("video/") ? baseType : "video/webm";
+      const file = new File([blob], `video-note-${Date.now()}.${ext}`, { type: mime });
       const form = new FormData();
       form.append("file", file);
       form.append("as_note", "true");
@@ -553,7 +736,7 @@ export default function ChatPage() {
         const data = await res.json().catch(() => ({}));
         showToast(data.detail || "Не удалось отправить кружок", "error");
         setCirclePhase("ready");
-        startCircleCamera(facing);
+        void startCircleCamera(facing);
         return;
       }
       const attachment: Attachment = await res.json();
@@ -562,7 +745,7 @@ export default function ChatPage() {
     } catch {
       showToast("Не удалось отправить кружок", "error");
       setCirclePhase("ready");
-      startCircleCamera(facing);
+      void startCircleCamera(facing);
     }
   };
 
@@ -579,6 +762,7 @@ export default function ChatPage() {
     if (previous && previous.state !== "inactive") {
       previous.ondataavailable = null;
       previous.onstop = null;
+      previous.onerror = null;
       try { previous.stop(); } catch {}
     }
     chunksRef.current = [];
@@ -587,44 +771,66 @@ export default function ChatPage() {
     setCirclePhase("starting");
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: facing, width: { ideal: 480 }, height: { ideal: 480 } },
-        audio: { echoCancellation: true, noiseSuppression: true },
-      });
+      const stream = await requestCircleStream(facing);
       circleStreamRef.current = stream;
       setCircleStream(stream);
 
-      const mime = pickVideoMime();
-      const recorder = new MediaRecorder(
-        stream,
-        mime ? { mimeType: mime, videoBitsPerSecond: 1_200_000 } : undefined,
-      );
+      const buildRecorder = () => {
+        const mime = pickVideoMime();
+        if (mime) {
+          try {
+            return new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 1_200_000 });
+          } catch {}
+        }
+        return new MediaRecorder(stream);
+      };
+      const recorder = buildRecorder();
       recorderRef.current = recorder;
       recorder.ondataavailable = (event) => {
-        if (event.data.size > 0) chunksRef.current.push(event.data);
+        if (event.data && event.data.size > 0) chunksRef.current.push(event.data);
+      };
+      recorder.onerror = () => {
+        stopCircleTimer();
+        setCircleOpen(false);
+        setCirclePhase("starting");
+        stopCircleTracks();
+        showToast("Ошибка записи видео — попробуйте ещё раз", "error");
       };
       recorder.onstop = () => {
-        stopCircleTracks();
-        stopCircleTimer();
-        const type = recorder.mimeType || "video/webm";
+        const type = recorder.mimeType || chunksRef.current[0]?.type || pickVideoMime() || "video/webm";
         const blob = new Blob(chunksRef.current, { type });
         chunksRef.current = [];
+        stopCircleTracks();
+        stopCircleTimer();
+        // В некоторых мобильных браузерах поток завершается вместе с камерой.
+        if (stream.getTracks().some((track) => track.readyState === "ended")) {
+          stream.getTracks().forEach((track) => { try { track.stop(); } catch {} });
+        }
         if (!blob.size) {
           setCirclePhase("ready");
           showToast("Не удалось записать видео", "error");
+          void startCircleCamera(facing);
           return;
         }
         // Как в Telegram: остановили запись — кружок сразу отправляется.
         void uploadCircle(blob);
       };
+      // Если система прервала камеру (звонок, сворачивание), аккуратно завершаем запись.
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack) {
+        videoTrack.addEventListener("ended", () => {
+          if (recorderRef.current === recorder && recorder.state === "recording") {
+            finishCircleRecording();
+          }
+        });
+      }
       setCirclePhase("ready");
     } catch (error: any) {
       stopCircleTracks();
       stopCircleTimer();
       setCircleOpen(false);
       setCirclePhase("starting");
-      const denied = error?.name === "NotAllowedError" || error?.name === "SecurityError";
-      showToast(denied ? "Разрешите доступ к камере и микрофону" : "Не удалось включить камеру", "error");
+      showToast(circleErrorMessage(error), "error");
     }
   };
 
@@ -636,7 +842,8 @@ export default function ChatPage() {
     setCircleSeconds(0);
     stopCircleTimer();
     try {
-      recorder.start(250);
+      // Без timeslice: на iOS Safari чанки с таймслайсом часто приходят пустыми.
+      recorder.start();
     } catch {
       showToast("Не удалось начать запись", "error");
       return;
@@ -656,6 +863,7 @@ export default function ChatPage() {
     if (recorder && recorder.state !== "inactive") {
       recorder.ondataavailable = null;
       recorder.onstop = null;
+      recorder.onerror = null;
       try { recorder.stop(); } catch {}
     }
     stopCircleTracks();
@@ -669,7 +877,7 @@ export default function ChatPage() {
   const openCircle = () => {
     if (!activeIdRef.current) return;
     setCircleOpen(true);
-    startCircleCamera(circleFacingRef.current);
+    void startCircleCamera(circleFacingRef.current);
   };
 
   const flipCircleCamera = () => {
@@ -677,7 +885,7 @@ export default function ChatPage() {
     const next = circleFacingRef.current === "user" ? "environment" : "user";
     setCircleFacing(next);
     circleFacingRef.current = next;
-    startCircleCamera(next);
+    void startCircleCamera(next);
   };
 
   const saveEdit = async (messageId: string) => {
@@ -838,7 +1046,7 @@ export default function ChatPage() {
   return (
     <div className="h-[100dvh] w-full flex overflow-hidden" style={{ background: pageBackground, color: isDark ? "#e5e7eb" : "#0f172a" }}>
       {toast && (
-        <div className={`fixed top-4 right-4 z-[300] px-4 py-2.5 rounded-xl shadow-lg text-white text-sm ${toast.type === "success" ? "bg-emerald-600" : "bg-red-600"}`}>
+        <div className={`tg-toast fixed top-3 left-3 right-3 sm:left-auto sm:right-4 z-[300] px-4 py-2.5 rounded-2xl shadow-lg text-white text-sm text-center sm:text-left ${toast.type === "success" ? "bg-emerald-600" : "bg-red-600"}`}>
           {toast.text}
         </div>
       )}
@@ -890,9 +1098,7 @@ export default function ChatPage() {
                   onClick={() => startDirect(u)}
                   className="w-full flex items-center gap-3 p-2 rounded-xl text-left hover:bg-black/5"
                 >
-                  <div className="w-9 h-9 rounded-full flex items-center justify-center text-white text-sm font-semibold" style={{ background: settings.accent }}>
-                    {displayName(u).slice(0, 1).toUpperCase()}
-                  </div>
+                  <Avatar user={u} size={36} accent={settings.accent} />
                   <div className="min-w-0">
                     <div className="text-sm font-medium truncate">{displayName(u)}</div>
                     {u.email && u.username && <div className="text-xs truncate" style={{ color: mutedText }}>{u.email}</div>}
@@ -924,9 +1130,7 @@ export default function ChatPage() {
                 onClick={() => setActiveId(conversation.id)}
                 className={`w-full flex items-center gap-3 px-3 py-2.5 text-left transition-colors ${active ? "bg-blue-500/10" : "hover:bg-black/5"}`}
               >
-                <div className="w-11 h-11 rounded-full flex items-center justify-center text-white font-semibold shrink-0" style={{ background: settings.accent }}>
-                  {conversation.type === "group" ? <Users size={20} /> : conversation.title.slice(0, 1).toUpperCase()}
-                </div>
+                <ConversationAvatar conversation={conversation} currentUserId={user?.id} accent={settings.accent} size={46} />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
                     <div className="font-semibold text-sm truncate flex-1">{conversation.title}</div>
@@ -954,9 +1158,7 @@ export default function ChatPage() {
               <button onClick={() => setActiveId(null)} className="md:hidden p-2 rounded-xl hover:bg-black/5">
                 <ChevronLeft size={20} />
               </button>
-              <div className="w-10 h-10 rounded-full flex items-center justify-center text-white font-semibold" style={{ background: settings.accent }}>
-                {activeConversation.type === "group" ? <Users size={18} /> : activeConversation.title.slice(0, 1).toUpperCase()}
-              </div>
+              <ConversationAvatar conversation={activeConversation} currentUserId={user?.id} accent={settings.accent} size={40} />
               <div className="min-w-0 flex-1">
                 <div className="font-semibold truncate">{activeConversation.title}</div>
                 <div className="text-xs truncate" style={{ color: mutedText }}>
@@ -989,8 +1191,9 @@ export default function ChatPage() {
                 const showSender = activeConversation.type === "group" && !own &&
                   (index === 0 || messages[index - 1].sender.id !== message.sender.id);
                 return (
-                  <div key={message.id} className={`flex mb-2 ${own ? "justify-end" : "justify-start"}`}>
-                    <div className={`max-w-[86%] md:max-w-[70%] rounded-2xl ${onlyNote ? "px-1 py-1" : "px-3.5 py-2 shadow-sm"} ${own ? "rounded-br-md" : "rounded-bl-md"}`} style={{ background: onlyNote ? "transparent" : own ? ownBubble : otherBubble, color: onlyNote ? (isDark ? "#e5e7eb" : "#374151") : own ? "#fff" : (isDark ? "#e5e7eb" : "#0f172a") }}>
+                  <div key={message.id} className={`flex mb-2 items-end gap-2 ${own ? "justify-end" : "justify-start"}`}>
+                    {showSender && <Avatar user={message.sender} size={28} accent={settings.accent} className="mb-1 tg-pop" />}
+                    <div className={`max-w-[86%] md:max-w-[70%] rounded-2xl tg-bubble ${onlyNote ? "px-1 py-1" : "px-3.5 py-2 shadow-sm"} ${own ? "rounded-br-md" : "rounded-bl-md"}`} style={{ background: onlyNote ? "transparent" : own ? ownBubble : otherBubble, color: onlyNote ? (isDark ? "#e5e7eb" : "#374151") : own ? "#fff" : (isDark ? "#e5e7eb" : "#0f172a") }}>
                       {showSender && (
                         <div className="text-xs font-semibold mb-1" style={{ color: settings.accent }}>
                           {displayName(message.sender)}
@@ -1012,7 +1215,7 @@ export default function ChatPage() {
                             <button onClick={() => setViewer(attachment)} className="relative block" title="Открыть видеокружок">
                               <video
                                 src={fileUrl(attachment.url)}
-                                className="w-40 h-40 md:w-48 md:h-48 rounded-full object-cover bg-black ring-2 ring-black/10 pointer-events-none"
+                                className="tg-circle w-40 h-40 md:w-48 md:h-48 object-cover bg-black ring-2 ring-black/10 pointer-events-none"
                                 autoPlay
                                 muted
                                 loop
@@ -1080,7 +1283,7 @@ export default function ChatPage() {
               <div ref={bottomRef} />
             </div>
 
-            <div className="p-3 md:p-4 border-t shrink-0" style={{ background: panelBackground, borderColor }}>
+            <div className="px-3 pt-3 pb-3 md:p-4 border-t shrink-0" style={{ background: panelBackground, borderColor, paddingBottom: "calc(env(safe-area-inset-bottom, 0px) + 12px)" }}>
               {attachments.length > 0 && (
                 <div className="flex flex-wrap gap-2 mb-2">
                   {attachments.map((attachment) => (
@@ -1124,7 +1327,7 @@ export default function ChatPage() {
                   onKeyDown={onInputKeyDown}
                   placeholder="Написать сообщение..."
                   rows={1}
-                  className="flex-1 rounded-2xl px-4 py-2.5 outline-none resize-none max-h-32 text-sm"
+                  className="flex-1 rounded-2xl px-4 py-2.5 outline-none resize-none max-h-32 text-base sm:text-sm"
                   style={{ background: isDark ? "#0f172a" : "#f1f5f9", color: isDark ? "#e5e7eb" : "#0f172a" }}
                 />
                 <button
@@ -1150,8 +1353,8 @@ export default function ChatPage() {
       </section>
 
       {newChatOpen && (
-        <div className="fixed inset-0 z-[200] bg-black/50 flex items-center justify-center p-4" onClick={() => setNewChatOpen(false)}>
-          <div className="w-full max-w-md rounded-2xl p-4 shadow-2xl" style={{ background: panelBackground }} onClick={(event) => event.stopPropagation()}>
+        <div className="tg-overlay fixed inset-0 z-[200] bg-black/50 flex items-end sm:items-center justify-center sm:p-4" onClick={() => setNewChatOpen(false)}>
+          <div className="tg-mobile-sheet w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-t-3xl sm:rounded-2xl p-4 pb-6 sm:pb-4 shadow-2xl" style={{ background: panelBackground }} onClick={(event) => event.stopPropagation()}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="font-bold text-lg">Новый чат</h3>
               <button onClick={() => setNewChatOpen(false)}><X size={20} /></button>
@@ -1167,9 +1370,7 @@ export default function ChatPage() {
             <div className="max-h-80 overflow-y-auto">
               {userResults.map((u) => (
                 <button key={u.id} onClick={() => startDirect(u)} className="w-full flex items-center gap-3 p-2.5 rounded-xl text-left hover:bg-black/5">
-                  <div className="w-9 h-9 rounded-full text-white flex items-center justify-center text-sm font-semibold" style={{ background: settings.accent }}>
-                    {displayName(u).slice(0, 1).toUpperCase()}
-                  </div>
+                  <Avatar user={u} size={36} accent={settings.accent} />
                   <div>
                     <div className="text-sm font-medium">{displayName(u)}</div>
                     {u.email && <div className="text-xs" style={{ color: mutedText }}>{u.email}</div>}
@@ -1183,8 +1384,8 @@ export default function ChatPage() {
       )}
 
       {groupOpen && (
-        <div className="fixed inset-0 z-[200] bg-black/50 flex items-center justify-center p-4" onClick={() => setGroupOpen(false)}>
-          <div className="w-full max-w-md rounded-2xl p-4 shadow-2xl" style={{ background: panelBackground }} onClick={(event) => event.stopPropagation()}>
+        <div className="tg-overlay fixed inset-0 z-[200] bg-black/50 flex items-end sm:items-center justify-center sm:p-4" onClick={() => setGroupOpen(false)}>
+          <div className="tg-mobile-sheet w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-t-3xl sm:rounded-2xl p-4 pb-6 sm:pb-4 shadow-2xl" style={{ background: panelBackground }} onClick={(event) => event.stopPropagation()}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="font-bold text-lg">Новая группа</h3>
               <button onClick={() => setGroupOpen(false)}><X size={20} /></button>
@@ -1216,6 +1417,7 @@ export default function ChatPage() {
                     <div className={`w-5 h-5 rounded-md border flex items-center justify-center ${checked ? "text-white" : ""}`} style={{ background: checked ? settings.accent : "transparent", borderColor }}>
                       {checked && <Check size={13} />}
                     </div>
+                    <Avatar user={u} size={30} accent={settings.accent} />
                     <div className="text-sm">{displayName(u)}</div>
                   </button>
                 );
@@ -1228,15 +1430,47 @@ export default function ChatPage() {
         </div>
       )}
 
+      <input
+        ref={avatarInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(event) => {
+          const file = event.target.files?.[0] || null;
+          event.target.value = "";
+          if (file) void uploadAvatar(file);
+        }}
+      />
+
       {settingsOpen && (
-        <div className="fixed inset-0 z-[200] bg-black/50 flex items-center justify-center p-4" onClick={() => setSettingsOpen(false)}>
-          <div className="w-full max-w-md rounded-2xl p-5 shadow-2xl" style={{ background: panelBackground }} onClick={(event) => event.stopPropagation()}>
+        <div className="tg-overlay fixed inset-0 z-[200] bg-black/50 flex items-end sm:items-center justify-center sm:p-4" onClick={() => setSettingsOpen(false)}>
+          <div className="tg-mobile-sheet w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-t-3xl sm:rounded-2xl p-5 pb-7 sm:pb-5 shadow-2xl" style={{ background: panelBackground }} onClick={(event) => event.stopPropagation()}>
             <div className="flex items-center justify-between mb-4">
               <h3 className="font-bold text-lg flex items-center gap-2"><Palette size={18} /> Оформление чата</h3>
               <button onClick={() => setSettingsOpen(false)}><X size={20} /></button>
             </div>
 
             <div className="space-y-4 text-sm">
+              <div>
+                <div className="font-medium mb-2">Профиль</div>
+                <div className="flex items-center gap-3">
+                  <Avatar user={user as ChatUser | null} size={56} accent={settings.accent} />
+                  <div className="min-w-0 flex-1">
+                    <div className="font-medium truncate">{displayName(user as ChatUser | null)}</div>
+                    <div className="text-xs truncate" style={{ color: mutedText }}>Аватарка видна в чатах и поиске</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => avatarInputRef.current?.click()}
+                    disabled={avatarUploading}
+                    className="px-3 py-2 rounded-xl text-white text-xs font-medium disabled:opacity-50 shrink-0"
+                    style={{ background: settings.accent }}
+                  >
+                    {avatarUploading ? "Загрузка…" : "Изменить"}
+                  </button>
+                </div>
+              </div>
+
               <div>
                 <div className="font-medium mb-2">Тема</div>
                 <div className="flex gap-2">
@@ -1347,13 +1581,13 @@ export default function ChatPage() {
 
       {circleOpen && (
         <div className="fixed inset-0 z-[255] bg-black/90 flex flex-col items-center justify-center p-4">
-          <div className="relative w-64 h-64 md:w-72 md:h-72 rounded-full overflow-hidden bg-black ring-4 ring-white/15 shadow-2xl">
+          <div className={`tg-circle-frame relative w-64 h-64 md:w-72 md:h-72 bg-black ring-4 ring-white/15 shadow-2xl ${circlePhase === "recording" ? "recording ring-red-500/70" : ""}`}>
             <video
               ref={circleVideoRef}
               muted
               autoPlay
               playsInline
-              className={`w-full h-full object-cover ${circlePhase === "uploading" ? "opacity-60" : ""}`}
+              className={`tg-circle w-full h-full object-cover ${circlePhase === "uploading" ? "opacity-60" : ""}`}
               style={circleFacing === "user" ? { transform: "scaleX(-1)" } : undefined}
             />
             {(circlePhase === "starting" || circlePhase === "uploading") && (
@@ -1413,7 +1647,7 @@ export default function ChatPage() {
                 <button
                   onClick={circlePhase === "recording" ? finishCircleRecording : startCircleRecording}
                   disabled={circlePhase !== "ready" && circlePhase !== "recording"}
-                  className="w-16 h-16 rounded-full bg-white text-gray-900 flex items-center justify-center shadow-lg disabled:opacity-40 active:scale-95 transition-transform"
+                  className="tg-press w-16 h-16 rounded-full bg-white text-gray-900 flex items-center justify-center shadow-lg disabled:opacity-40"
                   title={circlePhase === "recording" ? "Остановить и отправить" : "Начать запись"}
                 >
                   {circlePhase === "recording"
@@ -1457,7 +1691,7 @@ export default function ChatPage() {
                 autoPlay
                 loop
                 playsInline
-                className={`mx-auto bg-black ${viewer.kind === "video_note" ? "aspect-square rounded-full object-cover" : "max-h-[80vh] w-full rounded-xl"}`}
+                className={`mx-auto bg-black ${viewer.kind === "video_note" ? "aspect-square tg-circle object-cover" : "max-h-[80vh] w-full rounded-xl"}`}
                 style={viewer.kind === "video_note" ? { width: "min(80vw, 62vh, 520px)" } : undefined}
               />
             ) : viewer.kind === "pdf" ? (
