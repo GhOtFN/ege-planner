@@ -13,7 +13,7 @@ services:
     ports: ["8000:8000"]
     env_file: ./backend/.env
     depends_on: [db]
-    volumes: ["uploads:/app/uploads"]
+    volumes: ["uploads:/app/uploads"] # нужно только при UPLOAD_STORAGE=local (по умолчанию файлы в БД)
 
   frontend:
     build: ./frontend
