@@ -17,7 +17,17 @@ class Settings(BaseSettings):
     # Внешнее определение гео по IP (ipwho.is). Можно отключить переменной GEOIP_ENABLED=false
     geoip_enabled: bool = True
     # Куда складывать файлы из чатов.
+    # db    — в таблицу uploaded_files (по умолчанию: переживает рестарты и деплои на Render)
+    # local — в папку upload_dir на диске (для Docker-тома / Render Disk)
+    # s3    — в S3-совместимое хранилище (Cloudflare R2, MinIO, AWS S3)
+    upload_storage: str = "db"
     upload_dir: str = "uploads"
+    s3_endpoint_url: str = ""
+    s3_bucket: str = ""
+    s3_access_key_id: str = ""
+    s3_secret_access_key: str = ""
+    s3_region: str = "auto"
+    s3_prefix: str = "chats"
 
     class Config:
         env_file = ".env"
