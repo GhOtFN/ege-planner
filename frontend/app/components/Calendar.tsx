@@ -3,7 +3,7 @@ import { useState, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { format, startOfWeek, addDays, isSameDay } from "date-fns";
 import { ru } from "date-fns/locale";
-import { Plus, Settings, Trash2, CheckCircle2, Circle, BarChart2, StickyNote, AlertCircle, Target, MessageCircle, LayoutGrid } from "lucide-react";
+import { Plus, Settings, Trash2, CheckCircle2, Circle, BarChart2, StickyNote, AlertCircle, Target, MessageCircle, LayoutGrid, ChevronLeft, ChevronRight } from "lucide-react";
 import Link from "next/link";
 import { useAuth } from "../providers/AuthProvider";
 import { AdminShield } from "./AdminShield";
@@ -264,11 +264,11 @@ export function Calendar() {
           const isToday = isSameDay(day, new Date());
 
           return (
-            <div key={i} className={`bg-white border rounded-2xl p-3 md:p-2 min-h-[100px] md:min-h-[450px] shadow-sm flex flex-col ${isToday ? "ring-2 ring-blue-500 shadow-md" : ""}`}>
+            <div key={i} className={`bg-white border rounded-2xl p-2.5 md:p-2 min-h-0 md:min-h-[450px] shadow-sm flex flex-col ${isToday ? "ring-2 ring-blue-500 shadow-md" : ""}`}>
               
-              <div className={`text-center mb-2 pb-2 border-b ${isToday ? "text-blue-600 font-bold" : "text-gray-600"}`}>
-                <div className="text-[10px] md:text-xs capitalize">{format(day, "EEEE", { locale: ru })}</div>
-                <div className="text-2xl">{format(day, "d")}</div>
+              <div className={`flex items-center justify-center gap-2 md:block text-center mb-2 pb-2 border-b ${isToday ? "text-blue-600 font-bold" : "text-gray-600"}`}>
+                <div className="text-[11px] md:text-xs capitalize">{format(day, "EEEE", { locale: ru })}</div>
+                <div className="text-lg md:text-2xl leading-none">{format(day, "d")}</div>
               </div>
 
               <div className="space-y-2 flex-1">
@@ -314,35 +314,37 @@ export function Calendar() {
   };
 
   return (
-    <div className="p-4 max-w-7xl mx-auto relative">
+    <div className="px-3 py-4 md:p-4 max-w-7xl mx-auto relative pb-24 md:pb-4">
       <AnimatePresence>
         {toast && (
           <motion.div
             initial={{ opacity: 0, y: -20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}
-            className={`fixed top-4 right-4 z-[200] px-5 py-3 rounded-xl shadow-lg text-white text-sm font-medium ${toast.type === "success" ? "bg-green-600" : "bg-red-600"}`}
+            className={`fixed top-3 left-3 right-3 sm:left-auto sm:right-4 z-[200] px-5 py-3 rounded-xl shadow-lg text-white text-sm font-medium text-center sm:text-left ${toast.type === "success" ? "bg-green-600" : "bg-red-600"}`}
           >
             {toast.msg}
           </motion.div>
         )}
       </AnimatePresence>
 
-      <div className="flex justify-between items-center mb-4">
-        <h1 className="text-xl md:text-2xl font-bold text-gray-800">Мой план</h1>
-        <div className="flex gap-2 items-center">
+      <div className="flex flex-col gap-3 md:flex-row md:justify-between md:items-center mb-4">
+        <div className="flex items-center justify-between gap-2 min-w-0">
+          <h1 className="text-xl md:text-2xl font-bold text-gray-800 truncate">Мой план</h1>
           <AdminShield role={user?.role} />
-          <Link href="/chat" className="p-2.5 bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm transition-colors" title="Чат">
+        </div>
+        <div className="grid grid-cols-5 md:flex gap-1.5 md:gap-2 items-center">
+          <Link href="/chat" className="p-2.5 flex items-center justify-center bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm transition-colors" title="Чат" aria-label="Чат">
             <MessageCircle size={20} />
           </Link>
-          <Link href="/boards" className="p-2.5 bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm transition-colors" title="Доски">
+          <Link href="/boards" className="p-2.5 flex items-center justify-center bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm transition-colors" title="Доски" aria-label="Доски">
             <LayoutGrid size={20} />
           </Link>
-          <Link href="/exams" className="p-2.5 bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm transition-colors" title="Трекер пробников">
+          <Link href="/exams" className="p-2.5 flex items-center justify-center bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm transition-colors" title="Трекер пробников" aria-label="Трекер пробников">
             <Target size={20} />
           </Link>
-          <Link href="/stats" className="p-2.5 bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm transition-colors" title="Статистика">
+          <Link href="/stats" className="p-2.5 flex items-center justify-center bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm transition-colors" title="Статистика" aria-label="Статистика">
             <BarChart2 size={20} />
           </Link>
-          <Link href="/settings" className="p-2.5 bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm transition-colors" title="Настройки">
+          <Link href="/settings" className="p-2.5 flex items-center justify-center bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm transition-colors" title="Настройки" aria-label="Настройки">
             <Settings size={20} />
           </Link>
           <button onClick={openCreateModal} className="hidden md:flex items-center gap-2 bg-black text-white px-5 py-2.5 rounded-xl hover:bg-gray-800 shadow-md transition-transform active:scale-95 font-medium">
@@ -351,12 +353,16 @@ export function Calendar() {
         </div>
       </div>
 
-      <div className="flex items-center gap-2 mb-4 bg-white p-2 rounded-xl border w-fit shadow-sm overflow-x-auto max-w-full">
-        <button onClick={() => setCurrentDate(addDays(currentDate, -7))} className="px-3 py-1.5 hover:bg-gray-100 rounded-lg text-gray-600 font-medium">←</button>
-        <span className="font-semibold text-sm md:text-lg min-w-[130px] text-center capitalize text-gray-800">{format(currentDate, "LLLL yyyy", { locale: ru })}</span>
-        <button onClick={() => setCurrentDate(addDays(currentDate, 7))} className="px-3 py-1.5 hover:bg-gray-100 rounded-lg text-gray-600 font-medium">→</button>
-        <div className="w-px h-6 bg-gray-200 mx-1"></div>
-        <button onClick={() => setCurrentDate(new Date())} className="px-3 py-1.5 text-xs font-semibold text-blue-600 hover:bg-blue-50 rounded-lg transition-colors">Сегодня</button>
+      <div className="flex items-center gap-1.5 md:gap-2 mb-4 bg-white p-1.5 md:p-2 rounded-xl border w-full md:w-fit shadow-sm">
+        <button onClick={() => setCurrentDate(addDays(currentDate, -7))} className="p-2 shrink-0 hover:bg-gray-100 rounded-lg text-gray-600" title="Предыдущая неделя" aria-label="Предыдущая неделя">
+          <ChevronLeft size={18} />
+        </button>
+        <span className="font-semibold text-sm md:text-lg flex-1 min-w-0 text-center capitalize text-gray-800 leading-tight">{format(currentDate, "LLLL yyyy", { locale: ru })}</span>
+        <button onClick={() => setCurrentDate(addDays(currentDate, 7))} className="p-2 shrink-0 hover:bg-gray-100 rounded-lg text-gray-600" title="Следующая неделя" aria-label="Следующая неделя">
+          <ChevronRight size={18} />
+        </button>
+        <div className="w-px h-6 bg-gray-200 mx-0.5 md:mx-1 shrink-0"></div>
+        <button onClick={() => setCurrentDate(new Date())} className="px-2.5 md:px-3 py-1.5 text-xs font-semibold text-blue-600 hover:bg-blue-50 rounded-lg transition-colors shrink-0 whitespace-nowrap">Сегодня</button>
       </div>
 
       <div className="flex gap-2 mb-5 overflow-x-auto pb-2 scrollbar-hide">
@@ -378,7 +384,7 @@ export function Calendar() {
       {loading && tasks.length === 0 ? (
         <div className="flex flex-col md:grid md:grid-cols-7 gap-3 mt-4 animate-pulse">
           {Array.from({ length: 7 }).map((_, i) => (
-            <div key={i} className="bg-white border rounded-2xl p-3 min-h-[100px] md:min-h-[450px]">
+            <div key={i} className="bg-white border rounded-2xl p-2.5 md:p-3 min-h-0 md:min-h-[450px]">
               <div className="h-3 w-14 bg-gray-100 rounded mx-auto mb-2" />
               <div className="h-6 w-8 bg-gray-100 rounded mx-auto mb-4" />
               <div className="space-y-2">
@@ -395,7 +401,7 @@ export function Calendar() {
       {mounted && createPortal(
         <button
           onClick={openCreateModal}
-          className="md:hidden fixed bottom-6 right-6 bg-blue-600 text-white p-4 rounded-full shadow-xl z-40 active:scale-95 transition-transform flex items-center justify-center"
+          className="md:hidden fixed bottom-5 right-4 bg-blue-600 text-white p-4 rounded-full shadow-xl shadow-blue-600/30 z-40 active:scale-95 transition-transform flex items-center justify-center" style={{ marginBottom: "env(safe-area-inset-bottom)" }}
         >
           <Plus size={28} />
         </button>,
@@ -427,20 +433,20 @@ export function Calendar() {
               <motion.form
                 initial={{ scale: 0.9, y: 20 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.9, y: 20 }}
                 onSubmit={handleSaveTask}
-                className="bg-white p-6 rounded-2xl w-full max-w-sm space-y-4 shadow-2xl my-auto"
+                className="bg-white p-4 md:p-6 rounded-2xl w-full max-w-sm max-h-[92dvh] overflow-y-auto space-y-4 shadow-2xl my-auto"
               >
                 <h2 className="text-xl font-bold text-gray-800">{editingTaskId ? "Редактировать" : "Новое занятие"}</h2>
 
                 <div>
                   <label className="text-xs font-semibold text-gray-500 uppercase">Предмет</label>
-                  <select value={newSubjectId} onChange={e => setNewSubjectId(e.target.value)} className="w-full border p-3 rounded-xl bg-gray-50 text-sm font-medium mt-1">
+                  <select value={newSubjectId} onChange={e => setNewSubjectId(e.target.value)} className="w-full border p-3 rounded-xl bg-gray-50 text-base md:text-sm font-medium mt-1">
                     {subjects.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
                   </select>
                 </div>
 
                 <div>
                   <label className="text-xs font-semibold text-gray-500 uppercase">Время и дата</label>
-                  <input type="datetime-local" required value={newDate} onChange={e => setNewDate(e.target.value)} className="w-full border p-3 rounded-xl bg-gray-50 text-sm mt-1" />
+                  <input type="datetime-local" required value={newDate} onChange={e => setNewDate(e.target.value)} className="w-full border p-3 rounded-xl bg-gray-50 text-base md:text-sm mt-1" />
                 </div>
 
                 <div>
@@ -450,7 +456,7 @@ export function Calendar() {
 
                 <div>
                   <label className="text-xs font-semibold text-gray-500 uppercase">Заметки</label>
-                  <textarea value={newNotes} onChange={e => setNewNotes(e.target.value)} className="w-full border p-3 rounded-xl bg-gray-50 text-sm h-20 mt-1 resize-none" placeholder="Например: решить №13-15" />
+                  <textarea value={newNotes} onChange={e => setNewNotes(e.target.value)} className="w-full border p-3 rounded-xl bg-gray-50 text-base md:text-sm h-20 mt-1 resize-none" placeholder="Например: решить №13-15" />
                 </div>
 
                 <div>
