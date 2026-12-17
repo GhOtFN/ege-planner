@@ -12,6 +12,14 @@ class GroupConversationCreate(BaseModel):
     member_ids: list[UUID] = Field(default_factory=list)
 
 
+class ConversationUpdate(BaseModel):
+    title: str
+
+
+class ContactAliasUpdate(BaseModel):
+    alias: str
+
+
 class ChatMessageCreate(BaseModel):
     content: str = ""
     attachment_ids: list[UUID] = Field(default_factory=list)
