@@ -8,6 +8,8 @@ class Settings(BaseSettings):
     jwt_secret: str
     refresh_secret: str
     telegram_bot_token: str = ""
+    # Необязательно: username бота для входа через Telegram. Если пусто — берётся через getMe().
+    telegram_bot_username: str = ""
     bootstrap_superadmin_email: str = ""
     bootstrap_superadmin_password: str = ""
     frontend_url: str = "http://localhost:3000"
