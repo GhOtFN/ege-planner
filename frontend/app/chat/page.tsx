@@ -110,23 +110,18 @@ function isIOSDevice() {
   return iOS || iPadOS;
 }
 
-function pickVideoMime() {
+function pickVideoMime(hasAudio = true) {
   if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") return "";
   // Safari/iOS надёжно пишет MP4 (H.264/AAC), Android/Chrome — WebM (VP8/VP9 + Opus).
+  // Если у потока нет звуковой дорожки, кодек аудио в mimeType указывать нельзя —
+  // иначе Chrome на ноутбуке без микрофона принимает настройки, но start() падает.
   const candidates = isIOSDevice()
-    ? [
-        "video/mp4",
-        "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
-        "video/mp4;codecs=avc1.4D401E,mp4a.40.2",
-        "video/webm",
-      ]
-    : [
-        "video/webm;codecs=vp8,opus",
-        "video/webm;codecs=vp9,opus",
-        "video/webm",
-        "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
-        "video/mp4",
-      ];
+    ? (hasAudio
+        ? ["video/mp4", "video/mp4;codecs=avc1.42E01E,mp4a.40.2", "video/mp4;codecs=avc1.4D401E,mp4a.40.2", "video/webm"]
+        : ["video/mp4", "video/mp4;codecs=avc1.42E01E", "video/webm"])
+    : (hasAudio
+        ? ["video/webm;codecs=vp8,opus", "video/webm;codecs=vp9,opus", "video/webm", "video/mp4;codecs=avc1.42E01E,mp4a.40.2", "video/mp4"]
+        : ["video/webm;codecs=vp8", "video/webm;codecs=vp9", "video/webm", "video/mp4;codecs=avc1.42E01E", "video/mp4"]);
   for (const type of candidates) {
     try {
       if (MediaRecorder.isTypeSupported(type)) return type;
@@ -856,6 +851,71 @@ export default function ChatPage() {
     }
   };
 
+  const buildCircleRecorder = (session: number, forceDefault = false): MediaRecorder | null => {
+    const stream = circleStreamRef.current;
+    if (!stream) return null;
+    const hasAudio = stream.getAudioTracks().length > 0;
+    let rec: MediaRecorder | null = null;
+
+    if (!forceDefault) {
+      const mime = pickVideoMime(hasAudio);
+      if (mime) {
+        try {
+          rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 1_200_000 });
+        } catch {
+          rec = null;
+        }
+      }
+      if (!rec) {
+        try { rec = new MediaRecorder(stream); } catch { rec = null; }
+      }
+    } else {
+      // Запасной вариант: настройки по умолчанию, затем самый простой контейнер.
+      try { rec = new MediaRecorder(stream); } catch { rec = null; }
+      if (!rec) {
+        try { rec = new MediaRecorder(stream, { mimeType: hasAudio ? "video/webm" : "video/webm;codecs=vp8" }); } catch { rec = null; }
+      }
+    }
+    if (!rec) return null;
+
+    recorderRef.current = rec;
+    rec.ondataavailable = (event) => {
+      if (event.data && event.data.size > 0) chunksRef.current.push(event.data);
+    };
+    rec.onerror = () => {
+      if (session !== circleSessionRef.current) return;
+      stopCircleTimer();
+      stopCircleTracks();
+      setCirclePhase("error");
+      setCircleError("Ошибка записи видео — попробуйте ещё раз или выберите видео из галереи.");
+    };
+    rec.onstop = () => {
+      if (session !== circleSessionRef.current) return;
+      const type = rec?.mimeType || chunksRef.current[0]?.type || pickVideoMime(stream.getAudioTracks().length > 0) || "video/webm";
+      const blob = new Blob(chunksRef.current, { type });
+      chunksRef.current = [];
+      stopCircleTracks();
+      stopCircleTimer();
+      if (!blob.size) {
+        setCirclePhase("error");
+        setCircleError("Не удалось записать видео — попробуйте ещё раз.");
+        return;
+      }
+      // Как в Telegram: остановили запись — кружок сразу отправляется.
+      void uploadCircle(blob);
+    };
+    // Если система прервала камеру (звонок, сворачивание), аккуратно завершаем запись.
+    const videoTrack = stream.getVideoTracks()[0];
+    if (videoTrack) {
+      videoTrack.addEventListener("ended", () => {
+        if (session === circleSessionRef.current && recorderRef.current === rec && rec?.state === "recording") {
+          finishCircleRecording();
+        }
+      }, { once: true });
+    }
+    return rec;
+  };
+
   const startCircleCamera = async (facing: "user" | "environment" = circleFacing) => {
     const session = ++circleSessionRef.current;
     setCircleError(null);
@@ -890,61 +950,12 @@ export default function ChatPage() {
       circleStreamRef.current = stream;
       setCircleStream(stream);
 
-      let recorder: MediaRecorder | null = null;
-      const mime = pickVideoMime();
-      if (mime) {
-        try {
-          recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 1_200_000 });
-        } catch {
-          recorder = null;
-        }
-      }
-      if (!recorder) {
-        try { recorder = new MediaRecorder(stream); } catch { recorder = null; }
-      }
-      if (!recorder) {
-        try { recorder = new MediaRecorder(stream, { mimeType: "video/webm" }); } catch { recorder = null; }
-      }
+      const recorder = buildCircleRecorder(session);
       if (!recorder) {
         stopCircleTracks();
         setCirclePhase("error");
         setCircleError("Не удалось запустить запись видео. Выберите готовое видео из галереи.");
         return;
-      }
-      recorderRef.current = recorder;
-      recorder.ondataavailable = (event) => {
-        if (event.data && event.data.size > 0) chunksRef.current.push(event.data);
-      };
-      recorder.onerror = () => {
-        if (session !== circleSessionRef.current) return;
-        stopCircleTimer();
-        stopCircleTracks();
-        setCirclePhase("error");
-        setCircleError("Ошибка записи видео — попробуйте ещё раз или выберите видео из галереи.");
-      };
-      recorder.onstop = () => {
-        if (session !== circleSessionRef.current) return;
-        const type = recorder?.mimeType || chunksRef.current[0]?.type || pickVideoMime() || "video/webm";
-        const blob = new Blob(chunksRef.current, { type });
-        chunksRef.current = [];
-        stopCircleTracks();
-        stopCircleTimer();
-        if (!blob.size) {
-          setCirclePhase("error");
-          setCircleError("Не удалось записать видео — попробуйте ещё раз.");
-          return;
-        }
-        // Как в Telegram: остановили запись — кружок сразу отправляется.
-        void uploadCircle(blob);
-      };
-      // Если система прервала камеру (звонок, сворачивание), аккуратно завершаем запись.
-      const videoTrack = stream.getVideoTracks()[0];
-      if (videoTrack) {
-        videoTrack.addEventListener("ended", () => {
-          if (session === circleSessionRef.current && recorderRef.current === recorder && recorder?.state === "recording") {
-            finishCircleRecording();
-          }
-        });
       }
       setCirclePhase("ready");
     } catch (error: any) {
@@ -957,20 +968,51 @@ export default function ChatPage() {
   };
 
   const startCircleRecording = () => {
-    const recorder = recorderRef.current;
-    if (!recorder || recorder.state !== "inactive" || circlePhase !== "ready") return;
+    if (circlePhase !== "ready") return;
+    const session = circleSessionRef.current;
     chunksRef.current = [];
     circleSecondsRef.current = 0;
     setCircleSeconds(0);
     setCircleError(null);
     stopCircleTimer();
-    try {
-      // Без timeslice: на iOS Safari чанки с таймслайсом часто приходят пустыми.
-      recorder.start();
-    } catch {
-      setCircleError("Не удалось начать запись — нажмите ещё раз или выберите видео из галереи.");
+
+    let started = false;
+    const current = recorderRef.current;
+    if (current && current.state === "inactive") {
+      try {
+        current.start();
+        started = true;
+      } catch {
+        started = false;
+      }
+    }
+    if (!started) {
+      // Если выбранный mimeType не подошёл (частый случай на ноутбуках без микрофона
+      // или с нестандартным кодеком) — пересоздаём рекордер с настройками браузера по умолчанию.
+      try {
+        if (current && current.state !== "inactive") {
+          current.onstop = null;
+          current.onerror = null;
+          current.ondataavailable = null;
+          current.stop();
+        }
+      } catch {}
+      const retry = buildCircleRecorder(session, true);
+      if (retry) {
+        try {
+          retry.start();
+          started = true;
+        } catch {
+          started = false;
+        }
+      }
+    }
+
+    if (!started) {
+      setCircleError("Не удалось начать запись. Разрешите доступ к камере/микрофону или выберите видео из галереи.");
       return;
     }
+
     setCirclePhase("recording");
     circleTimerRef.current = setInterval(() => {
       circleSecondsRef.current += 1;
@@ -1953,6 +1995,12 @@ export default function ChatPage() {
                     : "Можно выбрать готовое видео из галереи"}
           </p>
 
+          {circleError && circlePhase !== "error" && (
+            <div className="mt-2 max-w-xs rounded-xl bg-amber-500/15 border border-amber-400/30 px-3 py-2 text-center text-xs text-amber-100">
+              {circleError}
+            </div>
+          )}
+
           {circlePhase === "error" ? (
             <div className="flex flex-col items-center gap-3 mt-4 w-full max-w-xs">
               <button
@@ -1991,7 +2039,7 @@ export default function ChatPage() {
               </button>
 
               <div className="relative w-20 h-20 flex items-center justify-center">
-                <svg className="absolute inset-0 -rotate-90" viewBox="0 0 80 80">
+                <svg className="absolute inset-0 -rotate-90 pointer-events-none" viewBox="0 0 80 80">
                   <circle cx="40" cy="40" r="37" fill="none" stroke="rgba(255,255,255,0.22)" strokeWidth="3" />
                   <circle
                     cx="40"
@@ -2012,9 +2060,10 @@ export default function ChatPage() {
                   </div>
                 ) : (
                   <button
+                    type="button"
                     onClick={circlePhase === "recording" ? finishCircleRecording : startCircleRecording}
                     disabled={circlePhase !== "ready" && circlePhase !== "recording"}
-                    className="tg-press w-16 h-16 rounded-full bg-white text-gray-900 flex items-center justify-center shadow-lg disabled:opacity-40"
+                    className="tg-press relative z-10 w-16 h-16 rounded-full bg-white text-gray-900 flex items-center justify-center shadow-lg disabled:opacity-40"
                     title={circlePhase === "recording" ? "Остановить и отправить" : "Начать запись"}
                   >
                     {circlePhase === "recording"
