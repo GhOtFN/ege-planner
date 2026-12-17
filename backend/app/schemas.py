@@ -131,3 +131,8 @@ class AdminUserUpdate(BaseModel):
 
 class SiteButtonsUpdate(BaseModel):
     hidden: list[str] = []
+
+class OnboardingComplete(BaseModel):
+    timezone: str = "Europe/Moscow"
+    subjects: list[SubjectCreate] = Field(default_factory=list)
+    exam_dates: dict | None = None
