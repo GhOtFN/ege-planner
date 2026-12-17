@@ -20,7 +20,6 @@ function urlBase64ToUint8Array(base64String: string) {
 export default function SettingsPage() {
   const { user, logout } = useAuth();
   const { isHidden } = useSiteSettings();
-  const [offset, setOffset] = useState(30);
   const [timezone, setTimezone] = useState("Europe/Moscow");
   const [telegramId, setTelegramId] = useState<number | null>(null);
   const [linkCode, setLinkCode] = useState("");
@@ -65,7 +64,6 @@ export default function SettingsPage() {
       ]);
       if (meRes.ok) {
         const me = await meRes.json();
-        setOffset(me.notification_offset ?? 30);
         setTimezone(me.timezone || "Europe/Moscow");
         setTelegramId(me.telegram_id || null);
         setExamDates(me.exam_dates || {});
@@ -87,7 +85,7 @@ export default function SettingsPage() {
     await apiFetch("/auth/me", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ notification_offset: Number(offset), timezone, exam_dates: examDates }),
+      body: JSON.stringify({ timezone, exam_dates: examDates }),
     });
     showToast("Настройки сохранены");
   };
@@ -147,6 +145,34 @@ export default function SettingsPage() {
       navigator.clipboard.writeText(url);
       showToast("Ссылка скопирована!");
     }
+  };
+
+  const handleDeleteShare = () => {
+    setConfirmModal({
+      title: "Удалить ссылку?",
+      msg: "Ссылка «Поделиться успехами» перестанет работать. При необходимости можно будет создать новую.",
+      action: async () => {
+        const res = await apiFetch("/auth/share-token", { method: "DELETE" });
+        if (res.ok) {
+          setShareLink("");
+          setConfirmModal(null);
+          showToast("Ссылка удалена");
+        } else {
+          showToast("Не удалось удалить ссылку", "error");
+        }
+      },
+    });
+  };
+
+  const handleLinkTelegram = async () => {
+    if (!linkCode.trim()) return;
+    const res = await apiFetch("/auth/link-telegram", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: linkCode.trim() }),
+    });
+    if (res.ok) { setLinkCode(""); fetchData(); showToast("Telegram привязан"); }
+    else showToast("Неверный код", "error");
   };
 
   const handleChangePassword = async () => {
@@ -282,10 +308,6 @@ export default function SettingsPage() {
             <option value="Asia/Vladivostok">Владивосток (UTC+10)</option>
           </select>
         </div>
-        <div>
-          <label className="text-sm font-semibold text-gray-700">За сколько минут напоминать по умолчанию?</label>
-          <input type="number" value={offset} onChange={e => setOffset(Number(e.target.value))} className="w-full border p-3 rounded-xl bg-gray-50 mt-1" />
-        </div>
         <button onClick={handleSave} className="px-5 py-2.5 bg-gray-800 text-white rounded-xl text-sm font-medium hover:bg-gray-900">Сохранить</button>
       </div>
 
@@ -315,15 +337,14 @@ export default function SettingsPage() {
             </div>
           ) : (
             <div className="flex gap-2">
-              <input value={linkCode} onChange={e => setLinkCode(e.target.value)} placeholder="Код из бота" className="flex-1 border p-2.5 rounded-xl text-sm bg-gray-50" />
-              <button onClick={async () => {
-                const res = await apiFetch("/auth/link-telegram", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ code: linkCode }),
-                });
-                if (res.ok) { setLinkCode(""); fetchData(); } else showToast("Неверный код", "error");
-              }} className="px-4 py-2 bg-blue-600 text-white rounded-xl text-sm">ОК</button>
+              <input
+                value={linkCode}
+                onChange={e => setLinkCode(e.target.value)}
+                onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); handleLinkTelegram(); } }}
+                placeholder="Код из бота"
+                className="flex-1 border p-2.5 rounded-xl text-sm bg-gray-50"
+              />
+              <button onClick={handleLinkTelegram} className="px-4 py-2 bg-blue-600 text-white rounded-xl text-sm">ОК</button>
             </div>
           )}
         </div>
@@ -341,7 +362,13 @@ export default function SettingsPage() {
           ))}
         </div>
         <div className="flex gap-2">
-          <input value={newSubjectName} onChange={e => setNewSubjectName(e.target.value)} placeholder="Новый предмет" className="flex-1 border p-2.5 rounded-xl text-sm bg-gray-50" />
+          <input
+            value={newSubjectName}
+            onChange={e => setNewSubjectName(e.target.value)}
+            onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); handleAddSubject(); } }}
+            placeholder="Новый предмет"
+            className="flex-1 border p-2.5 rounded-xl text-sm bg-gray-50"
+          />
           <button onClick={handleAddSubject} className="px-4 py-2 bg-black text-white rounded-xl text-sm">Добавить</button>
         </div>
       </div>
@@ -350,9 +377,14 @@ export default function SettingsPage() {
       <div className="bg-white rounded-2xl shadow-sm border p-5">
         <h3 className="font-bold mb-2 flex items-center gap-2"><Share2 size={20} className="text-purple-500" /> Поделиться успехами</h3>
         {shareLink ? (
-          <div className="flex gap-2">
-            <input readOnly value={shareLink} className="flex-1 bg-gray-50 border p-3 rounded-xl text-xs text-gray-600" />
-            <button onClick={() => { navigator.clipboard.writeText(shareLink); showToast("Скопировано"); }} className="px-4 py-2 bg-purple-100 text-purple-700 rounded-xl text-sm">Копировать</button>
+          <div className="space-y-2">
+            <div className="flex gap-2">
+              <input readOnly value={shareLink} className="flex-1 min-w-0 bg-gray-50 border p-3 rounded-xl text-xs text-gray-600" />
+              <button onClick={() => { navigator.clipboard.writeText(shareLink); showToast("Скопировано"); }} className="px-4 py-2 bg-purple-100 text-purple-700 rounded-xl text-sm shrink-0">Копировать</button>
+            </div>
+            <button onClick={handleDeleteShare} className="inline-flex items-center gap-1.5 text-xs text-red-500 hover:text-red-600 font-medium">
+              <Trash2 size={14} /> Удалить ссылку
+            </button>
           </div>
         ) : (
           <button onClick={handleShare} className="px-5 py-2.5 bg-purple-600 text-white rounded-xl text-sm font-medium">Создать ссылку</button>
@@ -364,7 +396,14 @@ export default function SettingsPage() {
         <h3 className="font-bold text-lg flex items-center gap-2"><KeyRound size={20} className="text-gray-600" /> Безопасность</h3>
         <div className="space-y-2">
           <input type="password" placeholder="Текущий пароль" value={oldPassword} onChange={e => setOldPassword(e.target.value)} className="w-full border p-3 rounded-xl text-sm bg-gray-50" />
-          <input type="password" placeholder="Новый пароль" value={newPassword} onChange={e => setNewPassword(e.target.value)} className="w-full border p-3 rounded-xl text-sm bg-gray-50" />
+          <input
+            type="password"
+            placeholder="Новый пароль"
+            value={newPassword}
+            onChange={e => setNewPassword(e.target.value)}
+            onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); handleChangePassword(); } }}
+            className="w-full border p-3 rounded-xl text-sm bg-gray-50"
+          />
         </div>
         <button onClick={handleChangePassword} className="px-5 py-2.5 bg-gray-800 text-white rounded-xl text-sm font-medium">Изменить</button>
 
