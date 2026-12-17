@@ -11,7 +11,8 @@ from app.auth.jwt import create_access_token
 from app.schemas import AdminActionRequest
 from app.activity.utils import log_action
 from app.models import BotMessage, Conversation, ConversationMember, ChatMessage
-from app.schemas import AdminPushReq, AdminTelegramReq, AdminUserUpdate
+from app.schemas import AdminPushReq, AdminTelegramReq, AdminUserUpdate, SiteButtonsUpdate
+from app.site import get_hidden_buttons, save_hidden_buttons, site_buttons_payload
 from app.bot.bot import bot
 from app.scheduler import send_push_to_user
 from app.chat.router import _conversation_payload, _serialize_messages
@@ -303,3 +304,32 @@ async def admin_chat_messages(
         "encryption_key": conv.encryption_key,
         "messages": await _serialize_messages(db, conv, list(res.scalars().all())),
     }
+
+@router.get("/site-buttons")
+async def admin_get_site_buttons(
+    current: User = Depends(require_superadmin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Список кнопок сайта и какие из них скрыты. Только суперадмин."""
+    hidden = await get_hidden_buttons(db)
+    return site_buttons_payload(hidden)
+
+
+@router.patch("/site-buttons")
+async def admin_update_site_buttons(
+    data: SiteButtonsUpdate,
+    request: Request,
+    current: User = Depends(require_superadmin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Скрыть/показать кнопки сайта для всех пользователей. Только суперадмин."""
+    before = await get_hidden_buttons(db)
+    hidden = await save_hidden_buttons(db, data.hidden)
+    await log_action(
+        request, db, "SITE_BUTTONS_UPDATE",
+        entity_type="site", entity_id="buttons",
+        before_state={"hidden": before},
+        after_state={"hidden": hidden},
+    )
+    await db.commit()
+    return site_buttons_payload(hidden)
