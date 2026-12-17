@@ -31,6 +31,8 @@ class User(Base):
     # Настройки оформления чатов (тема, обои, акцент, размер шрифта и т.д.)
     chat_settings: Mapped[dict | None] = mapped_column(JSON, default=dict)
     avatar_url: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Прошёл ли пользователь стартовую инструкцию (для новых аккаунтов — False).
+    onboarded: Mapped[bool] = mapped_column(Boolean, default=False, server_default="true")
     
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=func.now())
     __table_args__ = (CheckConstraint("role IN ('user','admin','superadmin')"),)
@@ -221,6 +223,7 @@ class Conversation(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     type: Mapped[str] = mapped_column(String(16), default="direct")  # direct / group
     title: Mapped[str | None] = mapped_column(String, nullable=True)
+    avatar_url: Mapped[str | None] = mapped_column(String, nullable=True)
     created_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     # Ключ шифрования переписки (Fernet). Доступен только участникам через сервер и админу.
     encryption_key: Mapped[str] = mapped_column(String, nullable=False)
@@ -253,9 +256,27 @@ class ChatMessage(Base):
     encrypted_content: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=func.now())
     edited_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    # Первый (до редактирования) текст — виден только суперадмину в админке.
+    original_encrypted_content: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     __table_args__ = (
         Index("ix_chat_messages_conversation_created", "conversation_id", "created_at"),
+    )
+
+
+class ContactAlias(Base):
+    """Личное имя собеседника, которое пользователь задал только для себя."""
+    __tablename__ = "contact_aliases"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    target_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    alias: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("owner_id", "target_id", name="uq_contact_alias"),
+        Index("ix_contact_aliases_owner", "owner_id"),
     )
 
 class ChatAttachment(Base):
