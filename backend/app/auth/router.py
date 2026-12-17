@@ -4,10 +4,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from passlib.context import CryptContext
 from datetime import datetime, timezone, timedelta
 from app.db import get_db
-from app.models import User, Session, TelegramLinkCode, TelegramAuthToken, PushSubscription
+from app.models import User, Session, TelegramLinkCode, TelegramAuthToken, PushSubscription, Subject
 from app.schemas import (
     UserRegister, UserLogin, TokenResponse, RefreshRequest, 
-    UserUpdate, TelegramLinkRequest, PasswordChange, PushSubscriptionCreate
+    UserUpdate, TelegramLinkRequest, PasswordChange, PushSubscriptionCreate, OnboardingComplete
 )
 from app.auth.jwt import create_access_token, create_refresh_token, decode_refresh
 from app.auth.deps import get_current_user
@@ -18,6 +18,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 import hashlib
 import secrets
 import re
+from zoneinfo import ZoneInfo
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -35,6 +36,7 @@ def _user_payload(user: User) -> dict:
         "username": user.username,
         "role": user.role,
         "avatar_url": user.avatar_url,
+        "onboarded": bool(user.onboarded),
     }
 
 async def _new_session(db: AsyncSession, request: Request, user: User) -> tuple[str, str, Session]:
@@ -272,6 +274,7 @@ async def telegram_status(token: str, request: Request, db: AsyncSession = Depen
         "streak_days": user.streak_days,
         "exam_dates": user.exam_dates or {},
         "weekly_template": user.weekly_template or [],
+        "onboarded": bool(user.onboarded),
     })
     return {
         "status": "confirmed",
@@ -294,6 +297,7 @@ async def me(current: User = Depends(get_current_user)):
         "timezone": current.timezone,
         "streak_days": current.streak_days,
         "avatar_url": current.avatar_url,
+        "onboarded": bool(current.onboarded),
         "exam_dates": current.exam_dates or {},
         "weekly_template": current.weekly_template or [], # <--- ВОЗВРАЩАЕМ ШАБЛОН
     }
@@ -416,6 +420,68 @@ async def generate_share_token(request: Request, current: User = Depends(get_cur
         await log_action(request, db, "SHARE_TOKEN_CREATE", entity_type="user", entity_id=str(current.id))
         await db.commit()
     return {"token": current.share_token}
+
+
+@router.delete("/share-token")
+async def delete_share_token(request: Request, current: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """Удалить публичную ссылку «Поделиться успехами»."""
+    old = current.share_token
+    current.share_token = None
+    await log_action(
+        request, db, "SHARE_TOKEN_DELETE",
+        entity_type="user", entity_id=str(current.id),
+        before_state={"share_token": old},
+    )
+    await db.commit()
+    return {"ok": True}
+
+
+@router.post("/onboarding/complete")
+async def complete_onboarding(
+    data: OnboardingComplete,
+    request: Request,
+    current: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Первый вход: сохраняем часовой пояс и предметы, закрываем инструкцию."""
+    timezone = (data.timezone or "Europe/Moscow").strip()
+    try:
+        ZoneInfo(timezone)
+    except Exception:
+        raise HTTPException(400, "Неизвестный часовой пояс")
+
+    existing_res = await db.execute(select(Subject.name).where(Subject.user_id == current.id))
+    existing_names = {str(name).strip().lower() for name in existing_res.scalars().all()}
+
+    created = []
+    for item in data.subjects:
+        name = (item.name or "").strip()[:64]
+        if not name or name.lower() in existing_names:
+            continue
+        color = item.color if re.fullmatch(r"#[0-9a-fA-F]{6}", item.color or "") else "#6B7280"
+        db.add(Subject(user_id=current.id, name=name, color=color))
+        existing_names.add(name.lower())
+        created.append(name)
+
+    before = {"timezone": current.timezone, "onboarded": bool(current.onboarded)}
+    current.timezone = timezone
+    if data.exam_dates is not None:
+        current.exam_dates = data.exam_dates
+    current.onboarded = True
+
+    await log_action(
+        request, db, "ONBOARDING_COMPLETE",
+        entity_type="user", entity_id=str(current.id),
+        before_state=before,
+        after_state={"timezone": timezone, "subjects": created, "onboarded": True},
+    )
+    await db.commit()
+    return {
+        "ok": True,
+        "onboarded": True,
+        "timezone": current.timezone,
+        "subjects": created,
+    }
 
 @router.post("/push-subscribe")
 async def subscribe_push(data: PushSubscriptionCreate, request: Request, current: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
