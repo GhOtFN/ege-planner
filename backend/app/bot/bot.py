@@ -1,18 +1,98 @@
 import random
+import re
+import secrets
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from aiogram import Bot, Dispatcher, Router, F, BaseMiddleware
 from aiogram.filters import CommandStart
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, TelegramObject
 from sqlalchemy import select, func
+from passlib.context import CryptContext
 from app.config import settings
 from app.db import async_session
-from app.models import User, TelegramLinkCode, Subject, Task, BotMessage
+from app.models import User, TelegramLinkCode, TelegramAuthToken, Subject, Task, BotMessage
 
 router = Router()
 bot = Bot(token=settings.telegram_bot_token) if settings.telegram_bot_token else None
 dp = Dispatcher()
 dp.include_router(router)
+
+_pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+_bot_username_cache: str | None = (settings.telegram_bot_username or "").strip().lstrip("@") or None
+
+
+async def get_bot_username() -> str | None:
+    """Username бота для deep-link входа. Кэшируется после первого getMe()."""
+    global _bot_username_cache
+    if _bot_username_cache:
+        return _bot_username_cache
+    if not bot:
+        return None
+    try:
+        me = await bot.get_me()
+        if me.username:
+            _bot_username_cache = me.username
+        return _bot_username_cache
+    except Exception:
+        return None
+
+
+def _make_tg_username(telegram_id: int, tg_username: str | None) -> str:
+    base = re.sub(r"[^a-zA-Z0-9_.-]", "", tg_username or "")[:24].lower()
+    if len(base) < 3:
+        base = f"tg{telegram_id}"
+    return base[:32]
+
+
+async def _unique_username(db, base: str) -> str:
+    candidate = base
+    for _ in range(30):
+        taken = await db.execute(select(User.id).where(func.lower(User.username) == candidate.lower()))
+        if not taken.scalar_one_or_none():
+            return candidate
+        candidate = f"{base[:24]}{random.randint(1000, 9999)}"
+    return f"{base[:20]}{secrets.token_hex(3)}"
+
+
+async def confirm_telegram_login(token: str, telegram_id: int, tg_username: str | None) -> tuple[bool, str]:
+    """Подтверждает вход из браузера: привязывает Telegram и создаёт аккаунт при необходимости."""
+    async with async_session() as db:
+        res = await db.execute(select(TelegramAuthToken).where(TelegramAuthToken.token == token))
+        auth = res.scalar_one_or_none()
+        now = datetime.now(timezone.utc)
+        if not auth:
+            return False, "Ссылка для входа недействительна. Откройте сайт и попробуйте снова."
+        expires = auth.expires_at
+        if expires is not None and expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+        if auth.status != "pending" or (expires is not None and expires < now):
+            return False, "Ссылка для входа устарела. Откройте сайт и запросите новую."
+
+        user_res = await db.execute(select(User).where(User.telegram_id == telegram_id))
+        user = user_res.scalar_one_or_none()
+        if not user:
+            username = await _unique_username(db, _make_tg_username(telegram_id, tg_username))
+            user = User(
+                telegram_id=telegram_id,
+                username=username,
+                email=None,
+                password_hash=_pwd_context.hash(secrets.token_urlsafe(32)),
+                role="user",
+            )
+            db.add(user)
+            await db.flush()
+            name = username
+        else:
+            if not user.username:
+                user.username = await _unique_username(db, _make_tg_username(telegram_id, tg_username))
+            name = user.username or user.email or "друг"
+
+        auth.telegram_id = telegram_id
+        auth.user_id = user.id
+        auth.status = "confirmed"
+        auth.confirmed_at = now
+        await db.commit()
+        return True, f"✅ Вход подтверждён, {name}!\nВернитесь на сайт — вход выполнится автоматически."
 
 WEEKDAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 
@@ -86,6 +166,19 @@ async def send_notification(telegram_id: int, text: str):
 # ==========================================
 @router.message(CommandStart())
 async def cmd_start(message: Message):
+    # Вход через Telegram: deep-link https://t.me/<bot>?start=login_<token>
+    text = message.text or ""
+    parts = text.split(maxsplit=1)
+    payload = parts[1].strip() if len(parts) > 1 else ""
+    if payload.startswith("login_"):
+        ok, reply = await confirm_telegram_login(
+            payload[len("login_"):],
+            message.from_user.id,
+            message.from_user.username,
+        )
+        await message.answer(reply)
+        return
+
     async with async_session() as db:
         res = await db.execute(select(User).where(User.telegram_id == message.from_user.id))
         user = res.scalar_one_or_none()
