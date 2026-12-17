@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import { Calendar } from "./components/Calendar";
+import { Onboarding } from "./components/Onboarding";
 import { useAuth } from "./providers/AuthProvider";
 import { Flame, Target } from "lucide-react";
 import { differenceInDays, parseISO } from "date-fns";
@@ -45,6 +46,7 @@ export default function Home() {
       </div>
       {/* Убрали motion.div с transform, чтобы fixed-элементы не улетали */}
       <Calendar />
+      <Onboarding />
     </main>
   );
 }
