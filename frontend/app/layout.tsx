@@ -1,5 +1,6 @@
 import "./globals.css";
 import { AuthProvider } from "./providers/AuthProvider";
+import { SiteSettingsProvider } from "./providers/SiteSettingsProvider";
 import { ImpersonationBanner } from "./components/ImpersonationBanner";
 import type { Metadata, Viewport } from "next";
 
@@ -28,10 +29,12 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   return (
     <html lang="ru">
       <body>
-        <AuthProvider>
-          <ImpersonationBanner />
-          {children}
-        </AuthProvider>
+        <SiteSettingsProvider>
+          <AuthProvider>
+            <ImpersonationBanner />
+            {children}
+          </AuthProvider>
+        </SiteSettingsProvider>
         <script dangerouslySetInnerHTML={{ __html: `
           if ('serviceWorker' in navigator) {
             navigator.serviceWorker.register('/sw.js');
