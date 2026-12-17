@@ -6,10 +6,19 @@ import { ru } from "date-fns/locale";
 import { Plus, Settings, Trash2, CheckCircle2, Circle, BarChart2, StickyNote, AlertCircle, Target, MessageCircle, LayoutGrid, ChevronLeft, ChevronRight } from "lucide-react";
 import Link from "next/link";
 import { useAuth } from "../providers/AuthProvider";
+import { useSiteSettings } from "../providers/SiteSettingsProvider";
 import { AdminShield } from "./AdminShield";
 import { motion, AnimatePresence } from "framer-motion";
 import confetti from "canvas-confetti";
 import { apiFetch } from "../lib/api";
+
+const navLinks = [
+  { id: "chat", href: "/chat", title: "Чат", icon: MessageCircle },
+  { id: "boards", href: "/boards", title: "Доски", icon: LayoutGrid },
+  { id: "exams", href: "/exams", title: "Трекер пробников", icon: Target },
+  { id: "stats", href: "/stats", title: "Статистика", icon: BarChart2 },
+  { id: "settings", href: "/settings", title: "Настройки", icon: Settings },
+];
 
 const subjectsCacheKey = (userId?: string) => `calendar_subjects_cache_v1_${userId || "anon"}`;
 const weekCacheKey = (weekStart: string, userId?: string) => `calendar_tasks_cache_v1_${userId || "anon"}_${weekStart}`;
@@ -41,6 +50,7 @@ const REMINDER_OPTIONS = [
 
 export function Calendar() {
   const { user, setUser } = useAuth();
+  const { isHidden } = useSiteSettings();
   const [currentDate, setCurrentDate] = useState(new Date());
   const [tasks, setTasks] = useState<Task[]>([]);
   const [subjects, setSubjects] = useState<Subject[]>([]);
@@ -331,22 +341,24 @@ export function Calendar() {
           <h1 className="text-xl md:text-2xl font-bold text-gray-800 truncate">Мой план</h1>
           <AdminShield role={user?.role} />
         </div>
-        <div className="grid grid-cols-5 md:flex gap-1.5 md:gap-2 items-center">
-          <Link href="/chat" className="p-2.5 flex items-center justify-center bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm transition-colors" title="Чат" aria-label="Чат">
-            <MessageCircle size={20} />
-          </Link>
-          <Link href="/boards" className="p-2.5 flex items-center justify-center bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm transition-colors" title="Доски" aria-label="Доски">
-            <LayoutGrid size={20} />
-          </Link>
-          <Link href="/exams" className="p-2.5 flex items-center justify-center bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm transition-colors" title="Трекер пробников" aria-label="Трекер пробников">
-            <Target size={20} />
-          </Link>
-          <Link href="/stats" className="p-2.5 flex items-center justify-center bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm transition-colors" title="Статистика" aria-label="Статистика">
-            <BarChart2 size={20} />
-          </Link>
-          <Link href="/settings" className="p-2.5 flex items-center justify-center bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm transition-colors" title="Настройки" aria-label="Настройки">
-            <Settings size={20} />
-          </Link>
+        <div
+          className="grid md:flex gap-1.5 md:gap-2 items-center"
+          style={{ gridTemplateColumns: `repeat(${Math.max(navLinks.filter(l => !isHidden(l.id)).length, 1)}, minmax(0, 1fr))` }}
+        >
+          {navLinks.filter(l => !isHidden(l.id)).map((l) => {
+            const Icon = l.icon;
+            return (
+              <Link
+                key={l.id}
+                href={l.href}
+                className="p-2.5 flex items-center justify-center bg-white border rounded-xl text-gray-600 hover:bg-gray-50 shadow-sm transition-colors"
+                title={l.title}
+                aria-label={l.title}
+              >
+                <Icon size={20} />
+              </Link>
+            );
+          })}
           <button onClick={openCreateModal} className="hidden md:flex items-center gap-2 bg-black text-white px-5 py-2.5 rounded-xl hover:bg-gray-800 shadow-md transition-transform active:scale-95 font-medium">
             <Plus size={18} /> Запланировать
           </button>
