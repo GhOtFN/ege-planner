@@ -67,6 +67,12 @@ MIGRATIONS = [
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS chat_settings JSON",
     # Аватарка пользователя (отображается в чатах и списке чатов).
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url VARCHAR",
+    # Онбординг новых пользователей.
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS onboarded BOOLEAN DEFAULT TRUE",
+    # Удалённые/изменённые сообщения и аватарка группы.
+    "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP WITH TIME ZONE",
+    "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS original_encrypted_content TEXT",
+    "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS avatar_url VARCHAR",
 ]
 
 
@@ -148,6 +154,7 @@ async def lifespan(app: FastAPI):
                             email=settings.bootstrap_superadmin_email,
                             password_hash=pwd_context.hash(safe_password),
                             role="superadmin",
+                            onboarded=True,
                         )
                     )
                     await db.commit()
