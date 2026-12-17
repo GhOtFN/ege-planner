@@ -2,8 +2,9 @@
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "../providers/AuthProvider";
-import { Shield, LogIn, ShieldAlert, ShieldCheck, Users, Activity, MessageCircle, MessagesSquare, Send, Bell, X, Globe2, MonitorSmartphone, KeyRound, Pencil, ArrowUp, ArrowDown } from "lucide-react";
+import { Shield, LogIn, ShieldAlert, ShieldCheck, Users, Activity, MessageCircle, MessagesSquare, Send, Bell, X, Globe2, MonitorSmartphone, KeyRound, Pencil, ArrowUp, ArrowDown, SlidersHorizontal, Eye, EyeOff, Loader2 } from "lucide-react";
 import { apiFetch } from "../lib/api";
+import { useSiteSettings } from "../providers/SiteSettingsProvider";
 
 
 type LogSortKey = "created_at" | "actor" | "action" | "ip" | "device";
@@ -39,8 +40,9 @@ function SortTh({ label, active, dir, onClick }: { label: string; active: boolea
 
 export default function AdminPage() {
   const { user } = useAuth();
+  const { setHidden: setSiteHidden } = useSiteSettings();
   const router = useRouter();
-  const [tab, setTab] = useState<"users" | "logs" | "requests" | "chat" | "platformChats">("users");
+  const [tab, setTab] = useState<"users" | "logs" | "requests" | "platformChats" | "buttons" | "chat">("users");
   const [users, setUsers] = useState<any[]>([]);
   const [logs, setLogs] = useState<any[]>([]);
   const [requestLogs, setRequestLogs] = useState<any[]>([]);
@@ -88,6 +90,11 @@ export default function AdminPage() {
   const [platformMessages, setPlatformMessages] = useState<any[]>([]);
   const [platformKey, setPlatformKey] = useState("");
 
+  // Кнопки сайта (только суперадмин)
+  const [siteButtons, setSiteButtons] = useState<any[]>([]);
+  const [siteButtonsLoading, setSiteButtonsLoading] = useState(false);
+  const [siteSavingId, setSiteSavingId] = useState<string | null>(null);
+
   // Редактирование пользователя главным админом
   const [userEdit, setUserEdit] = useState<{ id: string; username: string } | null>(null);
   const [editUsername, setEditUsername] = useState("");
@@ -124,6 +131,41 @@ export default function AdminPage() {
   const fetchPlatformChats = async () => {
     const res = await apiFetch("/admin/chats");
     if (res.ok) setPlatformChats(await res.json());
+  };
+
+  const fetchSiteButtons = async () => {
+    setSiteButtonsLoading(true);
+    const res = await apiFetch("/admin/site-buttons");
+    if (res.ok) {
+      const data = await res.json();
+      setSiteButtons(data.buttons || []);
+    } else {
+      showToast("Нет доступа (только суперадмин)", "error");
+    }
+    setSiteButtonsLoading(false);
+  };
+
+  const toggleSiteButton = async (btn: any) => {
+    if (siteSavingId) return;
+    const nextHidden = siteButtons
+      .filter((b) => (b.id === btn.id ? !b.hidden : b.hidden))
+      .map((b) => b.id);
+    setSiteSavingId(btn.id);
+    const res = await apiFetch("/admin/site-buttons", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ hidden: nextHidden }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setSiteButtons(data.buttons || []);
+      setSiteHidden(data.hidden || []);
+      showToast(btn.hidden ? `Кнопка «${btn.label}» показана` : `Кнопка «${btn.label}» скрыта для всех`);
+    } else {
+      const err = await res.json().catch(() => ({}));
+      showToast(err.detail || "Ошибка сохранения", "error");
+    }
+    setSiteSavingId(null);
   };
 
   const openPlatformChat = async (chat: any) => {
@@ -305,6 +347,14 @@ export default function AdminPage() {
         >
           <MessagesSquare size={18} /> Чаты платформы
         </button>
+        {user?.role === "superadmin" && (
+          <button
+            onClick={() => { setTab("buttons"); fetchSiteButtons(); }}
+            className={`pb-2 px-2 flex items-center gap-2 font-medium whitespace-nowrap ${tab === "buttons" ? "border-b-2 border-blue-600 text-blue-600" : "text-gray-500"}`}
+          >
+            <SlidersHorizontal size={18} /> Кнопки сайта
+          </button>
+        )}
         {chatUser && (
           <button onClick={() => setTab("chat")} className={`pb-2 px-2 flex items-center gap-2 font-medium ${tab === "chat" ? "border-b-2 border-blue-600 text-blue-600" : "text-gray-500"}`}>
             <MessageCircle size={18} /> Чат: {chatUser.username || chatUser.email}
@@ -528,6 +578,62 @@ export default function AdminPage() {
               <div className="text-sm text-gray-400 text-center py-16">Выберите чат слева, чтобы увидеть сообщения и ключ</div>
             )}
           </div>
+        </div>
+      )}
+
+      {tab === "buttons" && user?.role === "superadmin" && (
+        <div className="bg-white rounded-xl shadow p-4 md:p-5">
+          <div className="flex items-start gap-3 mb-4">
+            <div className="w-10 h-10 rounded-xl bg-purple-50 text-purple-600 flex items-center justify-center shrink-0">
+              <SlidersHorizontal size={20} />
+            </div>
+            <div>
+              <h2 className="font-bold text-gray-800">Кнопки сайта</h2>
+              <p className="text-xs text-gray-500 mt-0.5">
+                Скрывайте и возвращайте кнопки на главном экране и в настройках для всех пользователей. Изменения применяются сразу. Доступно только суперадмину.
+              </p>
+            </div>
+          </div>
+
+          {siteButtonsLoading ? (
+            <div className="py-10 flex items-center justify-center text-gray-400 gap-2"><Loader2 size={18} className="animate-spin" /> Загрузка...</div>
+          ) : (
+            <div className="divide-y">
+              {siteButtons.map((btn) => (
+                <div key={btn.id} className="py-3 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="font-medium text-gray-800 flex items-center gap-2">
+                      {btn.label}
+                      {btn.hidden && (
+                        <span className="text-[10px] uppercase font-bold px-1.5 py-0.5 rounded bg-red-50 text-red-600">скрыта</span>
+                      )}
+                    </div>
+                    <div className="text-xs text-gray-500 mt-0.5">{btn.description}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => toggleSiteButton(btn)}
+                    disabled={siteSavingId === btn.id}
+                    title={btn.hidden ? "Показать кнопку" : "Скрыть кнопку"}
+                    aria-label={btn.hidden ? "Показать кнопку" : "Скрыть кнопку"}
+                    className={`relative inline-flex items-center gap-2 px-3 py-2 rounded-xl text-sm font-medium transition-colors shrink-0 disabled:opacity-50 ${btn.hidden ? "bg-gray-100 text-gray-600 hover:bg-gray-200" : "bg-emerald-50 text-emerald-700 hover:bg-emerald-100"}`}
+                  >
+                    {siteSavingId === btn.id ? (
+                      <Loader2 size={16} className="animate-spin" />
+                    ) : btn.hidden ? (
+                      <EyeOff size={16} />
+                    ) : (
+                      <Eye size={16} />
+                    )}
+                    {btn.hidden ? "Показать" : "Скрыть"}
+                  </button>
+                </div>
+              ))}
+              {siteButtons.length === 0 && (
+                <div className="py-8 text-center text-sm text-gray-400">Список кнопок пуст</div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
