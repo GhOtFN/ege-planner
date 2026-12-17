@@ -128,3 +128,6 @@ class AdminTelegramReq(BaseModel):
 class AdminUserUpdate(BaseModel):
     username: str | None = None
     password: str | None = None
+
+class SiteButtonsUpdate(BaseModel):
+    hidden: list[str] = []
