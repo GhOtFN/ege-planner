@@ -4,14 +4,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from passlib.context import CryptContext
 from datetime import datetime, timezone, timedelta
 from app.db import get_db
-from app.models import User, Session, TelegramLinkCode, PushSubscription
+from app.models import User, Session, TelegramLinkCode, TelegramAuthToken, PushSubscription
 from app.schemas import (
     UserRegister, UserLogin, TokenResponse, RefreshRequest, 
     UserUpdate, TelegramLinkRequest, PasswordChange, PushSubscriptionCreate
 )
 from app.auth.jwt import create_access_token, create_refresh_token, decode_refresh
 from app.auth.deps import get_current_user
-from app.bot.bot import bot, send_notification
+from app.bot.bot import bot, send_notification, get_bot_username
 from app.activity.utils import log_action
 from app.activity.userinfo import get_client_ip, parse_user_agent, geo_from_headers
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
@@ -34,6 +34,7 @@ def _user_payload(user: User) -> dict:
         "email": user.email,
         "username": user.username,
         "role": user.role,
+        "avatar_url": user.avatar_url,
     }
 
 async def _new_session(db: AsyncSession, request: Request, user: User) -> tuple[str, str, Session]:
@@ -65,6 +66,8 @@ async def _new_session(db: AsyncSession, request: Request, user: User) -> tuple[
 
 @router.post("/register", response_model=TokenResponse)
 async def register(data: UserRegister, request: Request, db: AsyncSession = Depends(get_db)):
+    # Публичная регистрация отключена: новые пользователи входят через Telegram.
+    raise HTTPException(403, "Регистрация отключена. Войдите через Telegram.")
     identifier = data.identifier.lower()
     if not identifier:
         raise HTTPException(400, "Укажите логин или email")
@@ -184,6 +187,99 @@ async def refresh_token(data: RefreshRequest, request: Request, db: AsyncSession
         impersonator_id=str(session.impersonator_id) if session.impersonator_id else None,
     )
     return {"access_token": access, "refresh_token": data.refresh_token}
+
+TG_AUTH_TTL_MINUTES = 10
+
+
+@router.get("/telegram/config")
+async def telegram_config():
+    username = await get_bot_username()
+    return {
+        "enabled": bool(bot and username),
+        "bot_username": username,
+    }
+
+
+@router.post("/telegram/start")
+async def telegram_start(request: Request, db: AsyncSession = Depends(get_db)):
+    if not bot:
+        raise HTTPException(503, "Telegram-бот не настроен на сервере")
+    username = await get_bot_username()
+    if not username:
+        raise HTTPException(503, "Не удалось получить имя Telegram-бота")
+    token = secrets.token_urlsafe(32)
+    db.add(
+        TelegramAuthToken(
+            token=token,
+            status="pending",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=TG_AUTH_TTL_MINUTES),
+        )
+    )
+    await db.commit()
+    return {
+        "token": token,
+        "bot_username": username,
+        "deep_link": f"https://t.me/{username}?start=login_{token}",
+        "expires_in": TG_AUTH_TTL_MINUTES * 60,
+    }
+
+
+@router.get("/telegram/status")
+async def telegram_status(token: str, request: Request, db: AsyncSession = Depends(get_db)):
+    if not token:
+        raise HTTPException(400, "Не указан токен")
+    res = await db.execute(select(TelegramAuthToken).where(TelegramAuthToken.token == token))
+    auth = res.scalar_one_or_none()
+    if not auth:
+        raise HTTPException(404, "Ссылка для входа недействительна")
+    now = datetime.now(timezone.utc)
+    expires = auth.expires_at
+    if expires is not None and expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+
+    if auth.status == "pending" and expires is not None and expires < now:
+        auth.status = "expired"
+        await db.commit()
+
+    if auth.status == "pending":
+        return {"status": "pending"}
+    if auth.status == "expired":
+        return {"status": "expired"}
+    if auth.status == "consumed":
+        raise HTTPException(409, "Ссылка для входа уже использована. Запросите новую.")
+
+    if auth.status != "confirmed" or not auth.user_id:
+        return {"status": "pending"}
+
+    user_res = await db.execute(select(User).where(User.id == auth.user_id))
+    user = user_res.scalar_one_or_none()
+    if not user:
+        raise HTTPException(404, "Пользователь не найден")
+
+    # Одноразовость: токен входа больше не принимаем.
+    auth.status = "consumed"
+    access, refresh, session = await _new_session(db, request, user)
+    request.state.user_id = user.id
+    await log_action(request, db, "USER_LOGIN_TELEGRAM", entity_type="user", entity_id=str(user.id))
+    await db.commit()
+
+    payload = _user_payload(user)
+    payload.update({
+        "telegram_id": user.telegram_id,
+        "notification_offset": user.notification_offset,
+        "share_token": user.share_token,
+        "timezone": user.timezone,
+        "streak_days": user.streak_days,
+        "exam_dates": user.exam_dates or {},
+        "weekly_template": user.weekly_template or [],
+    })
+    return {
+        "status": "confirmed",
+        "access_token": access,
+        "refresh_token": refresh,
+        "user": payload,
+    }
+
 
 @router.get("/me")
 async def me(current: User = Depends(get_current_user)):
