@@ -3,9 +3,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
-  ArrowLeft, Check, ChevronLeft, Download, FileText, Image as ImageIcon,
-  Loader2, MessageCircle, Moon, Palette, Paperclip, Pencil, Plus,
-  Search, Send, Settings, Square, Sun, SwitchCamera, Users, Video, X,
+  ArrowLeft, Camera, Check, ChevronLeft, Download, FileText, Image as ImageIcon,
+  Loader2, MessageCircle, Moon, Palette, Paperclip, Pencil, Plus, RefreshCw,
+  Search, Send, Settings, Square, Sun, SwitchCamera, Trash2, Upload, Users, Video, X,
 } from "lucide-react";
 import { API_URL, apiFetch, getAccessToken, refreshAccessToken } from "../lib/api";
 import { useAuth } from "../providers/AuthProvider";
@@ -37,6 +37,8 @@ type Conversation = {
   id: string;
   type: "direct" | "group";
   title: string;
+  avatar_url?: string | null;
+  created_by?: string;
   members: Member[];
   last_message: Message | null;
   unread: number;
@@ -151,12 +153,8 @@ async function requestCircleStream(facing: "user" | "environment"): Promise<Medi
   }
   const attempts: MediaStreamConstraints[] = [
     {
-      video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 640 }, frameRate: { ideal: 30 }, aspectRatio: { ideal: 1 } },
-      audio: { echoCancellation: true, noiseSuppression: true },
-    },
-    {
-      video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 640 } },
-      audio: { echoCancellation: true, noiseSuppression: true },
+      video: { facingMode: facing, width: { ideal: 720 }, height: { ideal: 720 } },
+      audio: true,
     },
     { video: { facingMode: facing }, audio: false },
     { video: true, audio: false },
@@ -170,10 +168,6 @@ async function requestCircleStream(facing: "user" | "environment"): Promise<Medi
       const name = error?.name || "";
       // Отказ в разрешении не лечится сменой ограничений — не дёргаем пользователя повторно.
       if (name === "NotAllowedError" || name === "SecurityError" || name === "PermissionDeniedError") break;
-      if (name === "NotFoundError" && attempts.indexOf(constraints) < 2) {
-        // Нет микрофона или камеры подходящего формата — пробуем следующий вариант.
-        continue;
-      }
     }
   }
   throw lastError || new Error("Camera unavailable");
@@ -238,13 +232,27 @@ function ConversationAvatar({
   currentUserId,
   accent,
   size = 44,
+  label,
 }: {
   conversation: Conversation;
   currentUserId?: string;
   accent: string;
   size?: number;
+  label?: string;
 }) {
   if (conversation.type === "group") {
+    if (conversation.avatar_url) {
+      return (
+        <img
+          src={fileUrl(conversation.avatar_url)}
+          alt={conversation.title}
+          width={size}
+          height={size}
+          className="rounded-full object-cover shrink-0 shadow-sm ring-2 ring-white/70"
+          style={{ width: size, height: size }}
+        />
+      );
+    }
     return (
       <div
         className="rounded-full flex items-center justify-center text-white shrink-0 shadow-sm ring-2 ring-white/60"
@@ -259,7 +267,7 @@ function ConversationAvatar({
     );
   }
   const other = conversation.members?.find((m) => m.id !== currentUserId);
-  return <Avatar user={other} name={conversation.title} size={size} accent={accent} />;
+  return <Avatar user={other} name={label || conversation.title} size={size} accent={accent} />;
 }
 
 async function compressImage(file: File): Promise<File> {
@@ -302,6 +310,14 @@ export default function ChatPage() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editText, setEditText] = useState("");
   const [typing, setTyping] = useState<string | null>(null);
+  const [aliases, setAliases] = useState<Record<string, string>>({});
+  const [deleteTarget, setDeleteTarget] = useState<Message | null>(null);
+  const [deletingMessage, setDeletingMessage] = useState(false);
+  const [aliasModal, setAliasModal] = useState<ChatUser | null>(null);
+  const [aliasInput, setAliasInput] = useState("");
+  const [groupEditOpen, setGroupEditOpen] = useState(false);
+  const [groupTitleEdit, setGroupTitleEdit] = useState("");
+  const [groupAvatarUploading, setGroupAvatarUploading] = useState(false);
 
   const [newChatOpen, setNewChatOpen] = useState(false);
   const [groupOpen, setGroupOpen] = useState(false);
@@ -319,7 +335,8 @@ export default function ChatPage() {
   const [toast, setToast] = useState<{ text: string; type: "success" | "error" } | null>(null);
 
   const [circleOpen, setCircleOpen] = useState(false);
-  const [circlePhase, setCirclePhase] = useState<"starting" | "ready" | "recording" | "uploading">("starting");
+  const [circlePhase, setCirclePhase] = useState<"starting" | "ready" | "recording" | "uploading" | "error">("starting");
+  const [circleError, setCircleError] = useState<string | null>(null);
   const [circleSeconds, setCircleSeconds] = useState(0);
   const [circleStream, setCircleStream] = useState<MediaStream | null>(null);
   const [circleFacing, setCircleFacing] = useState<"user" | "environment">("user");
@@ -346,6 +363,10 @@ export default function ChatPage() {
   const circleSecondsRef = useRef(0);
   const circleFacingRef = useRef<"user" | "environment">("user");
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const groupAvatarInputRef = useRef<HTMLInputElement | null>(null);
+  const circleGalleryInputRef = useRef<HTMLInputElement | null>(null);
+  const circleConversationIdRef = useRef<string | null>(null);
+  const circleSessionRef = useRef(0);
   const circleClosingRef = useRef(false);
 
   useEffect(() => { circleFacingRef.current = circleFacing; }, [circleFacing]);
@@ -400,10 +421,37 @@ export default function ChatPage() {
     settingsReadyRef.current = true;
   }, []);
 
+  const loadAliases = useCallback(async () => {
+    const res = await apiFetch("/chat/aliases");
+    if (res.ok) {
+      const data = await res.json();
+      const map: Record<string, string> = {};
+      for (const item of data || []) {
+        if (item?.target_id && item?.alias) map[item.target_id] = item.alias;
+      }
+      setAliases(map);
+    }
+  }, []);
+
   useEffect(() => {
     loadConversations();
     loadSettings();
-  }, [loadConversations, loadSettings]);
+    loadAliases();
+  }, [loadConversations, loadSettings, loadAliases]);
+
+  const nameFor = useCallback((person?: ChatUser | null) => {
+    if (!person) return "Пользователь";
+    return aliases[person.id] || displayName(person);
+  }, [aliases]);
+
+  const titleFor = useCallback((conversation: Conversation | null) => {
+    if (!conversation) return "";
+    if (conversation.type === "direct") {
+      const other = conversation.members?.find((m) => m.id !== user?.id);
+      if (other) return nameFor(other);
+    }
+    return conversation.title || "Чат";
+  }, [nameFor, user?.id]);
 
   useEffect(() => {
     setTyping(null);
@@ -472,19 +520,43 @@ export default function ChatPage() {
           ? { ...c, last_message: message }
           : c
       )));
+    } else if (payload.type === "message_deleted" && payload.message_id) {
+      const cid = payload.conversation_id;
+      if (cid === activeIdRef.current) {
+        setMessages((prev) => prev.filter((m) => m.id !== payload.message_id));
+      }
+      setConversations((prev) => prev.map((c) => (
+        c.id === cid && c.last_message?.id === payload.message_id
+          ? { ...c, last_message: null }
+          : c
+      )));
+      loadConversations();
+    } else if (payload.type === "conversation_updated" && payload.conversation) {
+      const conversation: Conversation = payload.conversation;
+      setConversations((prev) => prev.map((c) => (c.id === conversation.id ? { ...c, ...conversation } : c)));
     } else if (payload.type === "conversation_created" && payload.conversation) {
       const conversation: Conversation = payload.conversation;
       setConversations((prev) => (
         prev.some((c) => c.id === conversation.id)
-          ? prev
+          ? prev.map((c) => (c.id === conversation.id ? { ...c, ...conversation } : c))
           : [conversation, ...prev]
       ));
+    } else if (payload.type === "avatar_updated" && payload.user_id) {
+      const uid = payload.user_id;
+      const avatar = payload.avatar_url || null;
+      setConversations((prev) => prev.map((c) => ({
+        ...c,
+        members: (c.members || []).map((m) => (m.id === uid ? { ...m, avatar_url: avatar } : m)),
+      })));
+      setMessages((prev) => prev.map((m) => (
+        m.sender?.id === uid ? { ...m, sender: { ...m.sender, avatar_url: avatar } } : m
+      )));
     } else if (payload.type === "typing" && payload.conversation_id === activeIdRef.current) {
       setTyping(payload.user || "Кто-то");
       if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
       typingTimerRef.current = setTimeout(() => setTyping(null), 2200);
     }
-  }, [scrollToBottom, updateConversationFromMessage, user?.id]);
+  }, [scrollToBottom, updateConversationFromMessage, user?.id, loadConversations]);
 
   useEffect(() => {
     handlerRef.current = handleSocketMessage;
@@ -593,15 +665,14 @@ export default function ChatPage() {
       const res = await apiFetch(`/chat/conversations/${id}/messages?limit=100`);
       if (!res.ok) return;
       const data: Message[] = await res.json();
-      setMessages((prev) => {
-        const byId = new Map(prev.map((m) => [m.id, m]));
-        for (const message of data) byId.set(message.id, message);
-        return Array.from(byId.values()).sort((a, b) => {
-          const at = a.created_at ? Date.parse(a.created_at) : 0;
-          const bt = b.created_at ? Date.parse(b.created_at) : 0;
-          return at - bt;
-        });
-      });
+      if (activeIdRef.current !== id) return;
+      // Сервер — источник истины: так удалённые и изменённые сообщения
+      // подхватываются даже без WebSocket.
+      setMessages(data.slice().sort((a, b) => {
+        const at = a.created_at ? Date.parse(a.created_at) : 0;
+        const bt = b.created_at ? Date.parse(b.created_at) : 0;
+        return at - bt;
+      }));
     };
     const interval = setInterval(sync, 4000);
     return () => clearInterval(interval);
@@ -622,6 +693,7 @@ export default function ChatPage() {
 
   useEffect(() => {
     return () => {
+      circleSessionRef.current += 1;
       if (circleTimerRef.current) clearInterval(circleTimerRef.current);
       const recorder = recorderRef.current;
       if (recorder && recorder.state !== "inactive") {
@@ -654,6 +726,16 @@ export default function ChatPage() {
         showToast(data.detail || "Не удалось загрузить аватарку", "error");
         return;
       }
+      const data = await res.json();
+      const avatar = data.avatar_url || null;
+      // Сразу обновляем себя в списке чатов и в сообщениях, не дожидаясь перезагрузки.
+      setConversations((prev) => prev.map((c) => ({
+        ...c,
+        members: (c.members || []).map((m) => (m.id === user?.id ? { ...m, avatar_url: avatar } : m)),
+      })));
+      setMessages((prev) => prev.map((m) => (
+        m.sender?.id === user?.id ? { ...m, sender: { ...m.sender, avatar_url: avatar } } : m
+      )));
       await refreshUser();
       showToast("Аватарка обновлена");
     } catch {
@@ -663,8 +745,8 @@ export default function ChatPage() {
     }
   };
 
-  const submitMessage = async (content: string, attachmentIds: string[]) => {
-    const conversationId = activeIdRef.current;
+  const submitMessage = async (content: string, attachmentIds: string[], conversationIdOverride?: string) => {
+    const conversationId = conversationIdOverride || activeIdRef.current;
     if (!conversationId) return null;
     const res = await apiFetch(`/chat/conversations/${conversationId}/messages`, {
       method: "POST",
@@ -677,9 +759,11 @@ export default function ChatPage() {
       return null;
     }
     const message: Message = await res.json();
-    setMessages((prev) => (prev.some((m) => m.id === message.id) ? prev : [...prev, message]));
+    if (message.conversation_id === activeIdRef.current) {
+      setMessages((prev) => (prev.some((m) => m.id === message.id) ? prev : [...prev, message]));
+    }
     updateConversationFromMessage(message, false);
-    scrollToBottom();
+    if (message.conversation_id === activeIdRef.current) scrollToBottom();
     return message;
   };
 
@@ -719,9 +803,30 @@ export default function ChatPage() {
     try { recorder.stop(); } catch {}
   };
 
+  const closeCircle = () => {
+    circleSessionRef.current += 1;
+    stopCircleTimer();
+    const recorder = recorderRef.current;
+    recorderRef.current = null;
+    if (recorder && recorder.state !== "inactive") {
+      recorder.ondataavailable = null;
+      recorder.onstop = null;
+      recorder.onerror = null;
+      try { recorder.stop(); } catch {}
+    }
+    stopCircleTracks();
+    chunksRef.current = [];
+    circleSecondsRef.current = 0;
+    setCircleSeconds(0);
+    setCirclePhase("starting");
+    setCircleError(null);
+    setCircleOpen(false);
+  };
+
   const uploadCircle = async (blob: Blob) => {
     const facing = circleFacingRef.current;
     setCirclePhase("uploading");
+    setCircleError(null);
     try {
       const baseType = (blob.type || "").split(";")[0].trim().toLowerCase();
       const isMp4 = baseType.includes("mp4");
@@ -735,24 +840,30 @@ export default function ChatPage() {
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
         showToast(data.detail || "Не удалось отправить кружок", "error");
-        setCirclePhase("ready");
-        void startCircleCamera(facing);
+        setCirclePhase("error");
+        setCircleError(data.detail || "Не удалось отправить кружок. Попробуйте ещё раз.");
+        void facing;
         return;
       }
       const attachment: Attachment = await res.json();
+      const convId = circleConversationIdRef.current || activeIdRef.current;
       closeCircle();
-      await submitMessage("", [attachment.id]);
+      await submitMessage("", [attachment.id], convId || undefined);
     } catch {
       showToast("Не удалось отправить кружок", "error");
-      setCirclePhase("ready");
-      void startCircleCamera(facing);
+      setCirclePhase("error");
+      setCircleError("Не удалось отправить кружок. Проверьте соединение и попробуйте снова.");
     }
   };
 
   const startCircleCamera = async (facing: "user" | "environment" = circleFacing) => {
+    const session = ++circleSessionRef.current;
+    setCircleError(null);
     if (typeof MediaRecorder === "undefined" || !navigator.mediaDevices?.getUserMedia) {
-      showToast("Запись кружков не поддерживается этим браузером", "error");
-      setCircleOpen(false);
+      stopCircleTracks();
+      stopCircleTimer();
+      setCirclePhase("error");
+      setCircleError("Этот браузер не поддерживает запись видео. Выберите готовое видео из галереи.");
       return;
     }
     stopCircleTracks();
@@ -772,44 +883,55 @@ export default function ChatPage() {
 
     try {
       const stream = await requestCircleStream(facing);
+      if (session !== circleSessionRef.current) {
+        stream.getTracks().forEach((track) => { try { track.stop(); } catch {} });
+        return;
+      }
       circleStreamRef.current = stream;
       setCircleStream(stream);
 
-      const buildRecorder = () => {
-        const mime = pickVideoMime();
-        if (mime) {
-          try {
-            return new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 1_200_000 });
-          } catch {}
+      let recorder: MediaRecorder | null = null;
+      const mime = pickVideoMime();
+      if (mime) {
+        try {
+          recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 1_200_000 });
+        } catch {
+          recorder = null;
         }
-        return new MediaRecorder(stream);
-      };
-      const recorder = buildRecorder();
+      }
+      if (!recorder) {
+        try { recorder = new MediaRecorder(stream); } catch { recorder = null; }
+      }
+      if (!recorder) {
+        try { recorder = new MediaRecorder(stream, { mimeType: "video/webm" }); } catch { recorder = null; }
+      }
+      if (!recorder) {
+        stopCircleTracks();
+        setCirclePhase("error");
+        setCircleError("Не удалось запустить запись видео. Выберите готовое видео из галереи.");
+        return;
+      }
       recorderRef.current = recorder;
       recorder.ondataavailable = (event) => {
         if (event.data && event.data.size > 0) chunksRef.current.push(event.data);
       };
       recorder.onerror = () => {
+        if (session !== circleSessionRef.current) return;
         stopCircleTimer();
-        setCircleOpen(false);
-        setCirclePhase("starting");
         stopCircleTracks();
-        showToast("Ошибка записи видео — попробуйте ещё раз", "error");
+        setCirclePhase("error");
+        setCircleError("Ошибка записи видео — попробуйте ещё раз или выберите видео из галереи.");
       };
       recorder.onstop = () => {
-        const type = recorder.mimeType || chunksRef.current[0]?.type || pickVideoMime() || "video/webm";
+        if (session !== circleSessionRef.current) return;
+        const type = recorder?.mimeType || chunksRef.current[0]?.type || pickVideoMime() || "video/webm";
         const blob = new Blob(chunksRef.current, { type });
         chunksRef.current = [];
         stopCircleTracks();
         stopCircleTimer();
-        // В некоторых мобильных браузерах поток завершается вместе с камерой.
-        if (stream.getTracks().some((track) => track.readyState === "ended")) {
-          stream.getTracks().forEach((track) => { try { track.stop(); } catch {} });
-        }
         if (!blob.size) {
-          setCirclePhase("ready");
-          showToast("Не удалось записать видео", "error");
-          void startCircleCamera(facing);
+          setCirclePhase("error");
+          setCircleError("Не удалось записать видео — попробуйте ещё раз.");
           return;
         }
         // Как в Telegram: остановили запись — кружок сразу отправляется.
@@ -819,18 +941,18 @@ export default function ChatPage() {
       const videoTrack = stream.getVideoTracks()[0];
       if (videoTrack) {
         videoTrack.addEventListener("ended", () => {
-          if (recorderRef.current === recorder && recorder.state === "recording") {
+          if (session === circleSessionRef.current && recorderRef.current === recorder && recorder?.state === "recording") {
             finishCircleRecording();
           }
         });
       }
       setCirclePhase("ready");
     } catch (error: any) {
+      if (session !== circleSessionRef.current) return;
       stopCircleTracks();
       stopCircleTimer();
-      setCircleOpen(false);
-      setCirclePhase("starting");
-      showToast(circleErrorMessage(error), "error");
+      setCirclePhase("error");
+      setCircleError(circleErrorMessage(error));
     }
   };
 
@@ -840,12 +962,13 @@ export default function ChatPage() {
     chunksRef.current = [];
     circleSecondsRef.current = 0;
     setCircleSeconds(0);
+    setCircleError(null);
     stopCircleTimer();
     try {
       // Без timeslice: на iOS Safari чанки с таймслайсом часто приходят пустыми.
       recorder.start();
     } catch {
-      showToast("Не удалось начать запись", "error");
+      setCircleError("Не удалось начать запись — нажмите ещё раз или выберите видео из галереи.");
       return;
     }
     setCirclePhase("recording");
@@ -856,26 +979,44 @@ export default function ChatPage() {
     }, 1000);
   };
 
-  const closeCircle = () => {
-    stopCircleTimer();
-    const recorder = recorderRef.current;
-    recorderRef.current = null;
-    if (recorder && recorder.state !== "inactive") {
-      recorder.ondataavailable = null;
-      recorder.onstop = null;
-      recorder.onerror = null;
-      try { recorder.stop(); } catch {}
+  const pickCircleVideo = async (file: File | null) => {
+    if (!file) return;
+    if (!file.type.startsWith("video/")) {
+      showToast("Выберите видеофайл", "error");
+      return;
     }
-    stopCircleTracks();
-    chunksRef.current = [];
-    circleSecondsRef.current = 0;
-    setCircleSeconds(0);
-    setCirclePhase("starting");
-    setCircleOpen(false);
+    if (file.size > 50 * 1024 * 1024) {
+      showToast("Видео должно быть меньше 50 МБ", "error");
+      return;
+    }
+    setCirclePhase("uploading");
+    setCircleError(null);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      form.append("as_note", "true");
+      const res = await apiFetch("/chat/upload", { method: "POST", body: form });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setCirclePhase("error");
+        setCircleError(data.detail || "Не удалось загрузить видео");
+        return;
+      }
+      const attachment: Attachment = await res.json();
+      const convId = circleConversationIdRef.current || activeIdRef.current;
+      closeCircle();
+      await submitMessage("", [attachment.id], convId || undefined);
+    } catch {
+      setCirclePhase("error");
+      setCircleError("Не удалось загрузить видео. Проверьте соединение.");
+    }
   };
 
   const openCircle = () => {
     if (!activeIdRef.current) return;
+    circleConversationIdRef.current = activeIdRef.current;
+    setCircleError(null);
+    setCirclePhase("starting");
     setCircleOpen(true);
     void startCircleCamera(circleFacingRef.current);
   };
@@ -891,6 +1032,13 @@ export default function ChatPage() {
   const saveEdit = async (messageId: string) => {
     const content = editText.trim();
     if (!content) return;
+    const original = messages.find((m) => m.id === messageId)?.content ?? "";
+    // Если текст не поменялся — просто закрываем редактор, сообщение не станет «изменено».
+    if (content === original.trim()) {
+      setEditingId(null);
+      setEditText("");
+      return;
+    }
     const res = await apiFetch(`/chat/messages/${messageId}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -903,6 +1051,137 @@ export default function ChatPage() {
       setEditText("");
     } else {
       showToast("Не удалось изменить сообщение", "error");
+    }
+  };
+
+  const deleteMessage = async () => {
+    if (!deleteTarget || deletingMessage) return;
+    setDeletingMessage(true);
+    const target = deleteTarget;
+    try {
+      const res = await apiFetch(`/chat/messages/${target.id}`, { method: "DELETE" });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        showToast(data.detail || "Не удалось удалить сообщение", "error");
+        return;
+      }
+      setMessages((prev) => prev.filter((m) => m.id !== target.id));
+      setConversations((prev) => prev.map((c) => (
+        c.id === target.conversation_id && c.last_message?.id === target.id
+          ? { ...c, last_message: null }
+          : c
+      )));
+      setDeleteTarget(null);
+      showToast("Сообщение удалено");
+      loadConversations();
+    } catch {
+      showToast("Нет связи с сервером", "error");
+    } finally {
+      setDeletingMessage(false);
+    }
+  };
+
+  const openAliasModal = (target: ChatUser) => {
+    setAliasModal(target);
+    setAliasInput(aliases[target.id] || "");
+  };
+
+  const saveAlias = async () => {
+    if (!aliasModal) return;
+    const target = aliasModal;
+    const alias = aliasInput.trim();
+    if (!alias) {
+      await resetAlias();
+      return;
+    }
+    const res = await apiFetch(`/chat/aliases/${target.id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ alias }),
+    });
+    if (res.ok) {
+      setAliases((prev) => ({ ...prev, [target.id]: alias }));
+      setAliasModal(null);
+      showToast("Имя собеседника сохранено");
+    } else {
+      const data = await res.json().catch(() => ({}));
+      showToast(data.detail || "Не удалось сохранить имя", "error");
+    }
+  };
+
+  const resetAlias = async () => {
+    if (!aliasModal) return;
+    const target = aliasModal;
+    const res = await apiFetch(`/chat/aliases/${target.id}`, { method: "DELETE" });
+    if (res.ok) {
+      setAliases((prev) => {
+        const next = { ...prev };
+        delete next[target.id];
+        return next;
+      });
+      setAliasModal(null);
+      showToast("Имя собеседника сброшено");
+    } else {
+      showToast("Не удалось сбросить имя", "error");
+    }
+  };
+
+  const saveGroupTitle = async () => {
+    const conv = activeConversation;
+    if (!conv || conv.type !== "group") return;
+    const title = groupTitleEdit.trim();
+    if (!title) {
+      showToast("Название группы не может быть пустым", "error");
+      return;
+    }
+    if (title === conv.title) {
+      setGroupEditOpen(false);
+      return;
+    }
+    const res = await apiFetch(`/chat/conversations/${conv.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title }),
+    });
+    if (res.ok) {
+      const updated: Conversation = await res.json();
+      setConversations((prev) => prev.map((c) => (c.id === updated.id ? { ...c, ...updated } : c)));
+      setGroupEditOpen(false);
+      showToast("Название группы обновлено");
+    } else {
+      const data = await res.json().catch(() => ({}));
+      showToast(data.detail || "Не удалось изменить название", "error");
+    }
+  };
+
+  const uploadGroupAvatar = async (file: File) => {
+    const conv = activeConversation;
+    if (!conv || conv.type !== "group") return;
+    if (!file.type.startsWith("image/")) {
+      showToast("Выберите изображение", "error");
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      showToast("Аватарка должна быть меньше 5 МБ", "error");
+      return;
+    }
+    setGroupAvatarUploading(true);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      const res = await apiFetch(`/chat/conversations/${conv.id}/avatar`, { method: "POST", body: form });
+      if (res.ok) {
+        const updated: Conversation = await res.json();
+        setConversations((prev) => prev.map((c) => (c.id === updated.id ? { ...c, ...updated } : c)));
+        showToast("Аватарка группы обновлена");
+      } else {
+        const data = await res.json().catch(() => ({}));
+        showToast(data.detail || "Не удалось загрузить аватарку", "error");
+      }
+    } catch {
+      showToast("Нет связи с сервером", "error");
+    } finally {
+      setGroupAvatarUploading(false);
     }
   };
 
@@ -1130,10 +1409,10 @@ export default function ChatPage() {
                 onClick={() => setActiveId(conversation.id)}
                 className={`w-full flex items-center gap-3 px-3 py-2.5 text-left transition-colors ${active ? "bg-blue-500/10" : "hover:bg-black/5"}`}
               >
-                <ConversationAvatar conversation={conversation} currentUserId={user?.id} accent={settings.accent} size={46} />
+                <ConversationAvatar conversation={conversation} currentUserId={user?.id} accent={settings.accent} size={46} label={titleFor(conversation)} />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
-                    <div className="font-semibold text-sm truncate flex-1">{conversation.title}</div>
+                    <div className="font-semibold text-sm truncate flex-1">{titleFor(conversation)}</div>
                     <div className="text-[11px] shrink-0" style={{ color: mutedText }}>{formatDate(last?.created_at)}</div>
                   </div>
                   <div className="flex items-center gap-2">
@@ -1158,15 +1437,37 @@ export default function ChatPage() {
               <button onClick={() => setActiveId(null)} className="md:hidden p-2 rounded-xl hover:bg-black/5">
                 <ChevronLeft size={20} />
               </button>
-              <ConversationAvatar conversation={activeConversation} currentUserId={user?.id} accent={settings.accent} size={40} />
+              <ConversationAvatar conversation={activeConversation} currentUserId={user?.id} accent={settings.accent} size={40} label={titleFor(activeConversation)} />
               <div className="min-w-0 flex-1">
-                <div className="font-semibold truncate">{activeConversation.title}</div>
+                <div className="font-semibold truncate">{titleFor(activeConversation)}</div>
                 <div className="text-xs truncate" style={{ color: mutedText }}>
                   {typing ? `${typing} печатает...` : activeConversation.type === "group"
                     ? `${activeConversation.members.length} участников`
                     : "личный чат"}
                 </div>
               </div>
+              {activeConversation.type === "direct" ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const other = activeConversation.members?.find((m) => m.id !== user?.id);
+                    if (other) openAliasModal(other);
+                  }}
+                  className="p-2 rounded-xl hover:bg-black/5 shrink-0"
+                  title="Изменить имя собеседника (видно только вам)"
+                >
+                  <Pencil size={17} />
+                </button>
+              ) : activeConversation.created_by === user?.id ? (
+                <button
+                  type="button"
+                  onClick={() => { setGroupTitleEdit(activeConversation.title); setGroupEditOpen(true); }}
+                  className="p-2 rounded-xl hover:bg-black/5 shrink-0"
+                  title="Настройки группы"
+                >
+                  <Pencil size={17} />
+                </button>
+              ) : null}
             </header>
 
             <div className="flex-1 overflow-y-auto px-3 md:px-6 py-4" style={{ fontSize }}>
@@ -1196,7 +1497,7 @@ export default function ChatPage() {
                     <div className={`max-w-[86%] md:max-w-[70%] rounded-2xl tg-bubble ${onlyNote ? "px-1 py-1" : "px-3.5 py-2 shadow-sm"} ${own ? "rounded-br-md" : "rounded-bl-md"}`} style={{ background: onlyNote ? "transparent" : own ? ownBubble : otherBubble, color: onlyNote ? (isDark ? "#e5e7eb" : "#374151") : own ? "#fff" : (isDark ? "#e5e7eb" : "#0f172a") }}>
                       {showSender && (
                         <div className="text-xs font-semibold mb-1" style={{ color: settings.accent }}>
-                          {displayName(message.sender)}
+                          {nameFor(message.sender)}
                         </div>
                       )}
 
@@ -1248,6 +1549,15 @@ export default function ChatPage() {
                           <textarea
                             value={editText}
                             onChange={(event) => setEditText(event.target.value)}
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter" && !event.shiftKey) {
+                                event.preventDefault();
+                                saveEdit(message.id);
+                              } else if (event.key === "Escape") {
+                                setEditingId(null);
+                                setEditText("");
+                              }
+                            }}
                             className="w-full rounded-xl p-2 text-sm text-gray-900 bg-white/90 outline-none resize-none"
                             rows={2}
                             autoFocus
@@ -1267,13 +1577,22 @@ export default function ChatPage() {
                         {message.edited_at && <span className="text-[10px] opacity-60">изменено</span>}
                         <span className="text-[10px] opacity-60">{formatTime(message.created_at)}</span>
                         {own && editingId !== message.id && (
-                          <button
-                            onClick={() => { setEditingId(message.id); setEditText(message.content); }}
-                            className="opacity-60 hover:opacity-100"
-                            title="Редактировать"
-                          >
-                            <Pencil size={12} />
-                          </button>
+                          <>
+                            <button
+                              onClick={() => { setEditingId(message.id); setEditText(message.content); }}
+                              className="opacity-60 hover:opacity-100"
+                              title="Редактировать"
+                            >
+                              <Pencil size={12} />
+                            </button>
+                            <button
+                              onClick={() => setDeleteTarget(message)}
+                              className="opacity-60 hover:opacity-100 hover:text-red-500"
+                              title="Удалить сообщение"
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </>
                         )}
                       </div>
                     </div>
@@ -1362,6 +1681,7 @@ export default function ChatPage() {
             <input
               value={userSearch}
               onChange={(event) => { setUserSearch(event.target.value); searchUsers(event.target.value); }}
+              onKeyDown={(event) => { if (event.key === "Enter" && userResults[0]) { event.preventDefault(); startDirect(userResults[0]); } }}
               placeholder="Имя пользователя или email"
               className="w-full rounded-xl px-3 py-2.5 text-sm outline-none mb-3"
               style={{ background: isDark ? "#0f172a" : "#f1f5f9" }}
@@ -1393,6 +1713,7 @@ export default function ChatPage() {
             <input
               value={groupTitle}
               onChange={(event) => setGroupTitle(event.target.value)}
+              onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); createGroup(); } }}
               placeholder="Название группы"
               className="w-full rounded-xl px-3 py-2.5 text-sm outline-none mb-2"
               style={{ background: isDark ? "#0f172a" : "#f1f5f9" }}
@@ -1439,6 +1760,17 @@ export default function ChatPage() {
           const file = event.target.files?.[0] || null;
           event.target.value = "";
           if (file) void uploadAvatar(file);
+        }}
+      />
+      <input
+        ref={groupAvatarInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(event) => {
+          const file = event.target.files?.[0] || null;
+          event.target.value = "";
+          if (file) void uploadGroupAvatar(file);
         }}
       />
 
@@ -1581,7 +1913,7 @@ export default function ChatPage() {
 
       {circleOpen && (
         <div className="fixed inset-0 z-[255] bg-black/90 flex flex-col items-center justify-center p-4">
-          <div className={`tg-circle-frame relative w-64 h-64 md:w-72 md:h-72 bg-black ring-4 ring-white/15 shadow-2xl ${circlePhase === "recording" ? "recording ring-red-500/70" : ""}`}>
+          <div className={`tg-circle-frame relative w-64 h-64 md:w-72 md:h-72 bg-black ring-4 ring-white/15 shadow-2xl overflow-hidden ${circlePhase === "recording" ? "recording ring-red-500/70" : ""}`}>
             <video
               ref={circleVideoRef}
               muted
@@ -1601,6 +1933,12 @@ export default function ChatPage() {
                 {formatDuration(circleSeconds)} / 1:00
               </div>
             )}
+            {circlePhase === "error" && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 p-4 text-center bg-black/70 text-white">
+                <Video size={30} className="opacity-60" />
+                <div className="text-xs leading-relaxed">{circleError || "Не удалось включить камеру"}</div>
+              </div>
+            )}
           </div>
 
           <p className="text-center text-sm text-white/80 mt-4 max-w-xs">
@@ -1610,61 +1948,228 @@ export default function ChatPage() {
                 ? "Нажмите, чтобы записать кружок"
                 : circlePhase === "recording"
                   ? "Нажмите ещё раз — кружок сразу отправится"
-                  : "Отправляем кружок…"}
+                  : circlePhase === "uploading"
+                    ? "Отправляем кружок…"
+                    : "Можно выбрать готовое видео из галереи"}
           </p>
 
-          <div className="flex items-center justify-center gap-7 mt-3">
-            <button
-              onClick={closeCircle}
-              disabled={circlePhase === "uploading"}
-              className="w-12 h-12 rounded-full bg-white/15 text-white flex items-center justify-center disabled:opacity-30"
-              title="Закрыть"
-            >
-              <X size={22} />
-            </button>
-
-            <div className="relative w-20 h-20 flex items-center justify-center">
-              <svg className="absolute inset-0 -rotate-90" viewBox="0 0 80 80">
-                <circle cx="40" cy="40" r="37" fill="none" stroke="rgba(255,255,255,0.22)" strokeWidth="3" />
-                <circle
-                  cx="40"
-                  cy="40"
-                  r="37"
-                  fill="none"
-                  stroke="#ef4444"
-                  strokeWidth="3"
-                  strokeLinecap="round"
-                  strokeDasharray={2 * Math.PI * 37}
-                  strokeDashoffset={2 * Math.PI * 37 * (1 - (circlePhase === "recording" ? Math.min(1, circleSeconds / 60) : 0))}
-                  className="transition-all duration-300"
-                />
-              </svg>
-              {circlePhase === "uploading" ? (
-                <div className="w-16 h-16 rounded-full bg-white/15 text-white flex items-center justify-center">
-                  <Loader2 className="animate-spin" size={26} />
-                </div>
-              ) : (
+          {circlePhase === "error" ? (
+            <div className="flex flex-col items-center gap-3 mt-4 w-full max-w-xs">
+              <button
+                type="button"
+                onClick={() => circleGalleryInputRef.current?.click()}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-white text-gray-900 text-sm font-semibold"
+              >
+                <Upload size={17} /> Выбрать видео из галереи
+              </button>
+              <div className="flex items-center gap-3 w-full">
                 <button
-                  onClick={circlePhase === "recording" ? finishCircleRecording : startCircleRecording}
-                  disabled={circlePhase !== "ready" && circlePhase !== "recording"}
-                  className="tg-press w-16 h-16 rounded-full bg-white text-gray-900 flex items-center justify-center shadow-lg disabled:opacity-40"
-                  title={circlePhase === "recording" ? "Остановить и отправить" : "Начать запись"}
+                  type="button"
+                  onClick={() => void startCircleCamera(circleFacing)}
+                  className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-white/15 text-white text-sm font-medium"
                 >
-                  {circlePhase === "recording"
-                    ? <Square size={24} fill="#ef4444" className="text-red-500" />
-                    : <span className="w-7 h-7 rounded-full bg-red-500" />}
+                  <RefreshCw size={15} /> Повторить
                 </button>
-              )}
+                <button
+                  type="button"
+                  onClick={closeCircle}
+                  className="flex-1 px-4 py-2.5 rounded-xl bg-white/15 text-white text-sm font-medium"
+                >
+                  Закрыть
+                </button>
+              </div>
             </div>
+          ) : (
+            <div className="flex items-center justify-center gap-7 mt-3">
+              <button
+                onClick={closeCircle}
+                disabled={circlePhase === "uploading"}
+                className="w-12 h-12 rounded-full bg-white/15 text-white flex items-center justify-center disabled:opacity-30"
+                title="Закрыть"
+              >
+                <X size={22} />
+              </button>
 
+              <div className="relative w-20 h-20 flex items-center justify-center">
+                <svg className="absolute inset-0 -rotate-90" viewBox="0 0 80 80">
+                  <circle cx="40" cy="40" r="37" fill="none" stroke="rgba(255,255,255,0.22)" strokeWidth="3" />
+                  <circle
+                    cx="40"
+                    cy="40"
+                    r="37"
+                    fill="none"
+                    stroke="#ef4444"
+                    strokeWidth="3"
+                    strokeLinecap="round"
+                    strokeDasharray={2 * Math.PI * 37}
+                    strokeDashoffset={2 * Math.PI * 37 * (1 - (circlePhase === "recording" ? Math.min(1, circleSeconds / 60) : 0))}
+                    className="transition-all duration-300"
+                  />
+                </svg>
+                {circlePhase === "uploading" ? (
+                  <div className="w-16 h-16 rounded-full bg-white/15 text-white flex items-center justify-center">
+                    <Loader2 className="animate-spin" size={26} />
+                  </div>
+                ) : (
+                  <button
+                    onClick={circlePhase === "recording" ? finishCircleRecording : startCircleRecording}
+                    disabled={circlePhase !== "ready" && circlePhase !== "recording"}
+                    className="tg-press w-16 h-16 rounded-full bg-white text-gray-900 flex items-center justify-center shadow-lg disabled:opacity-40"
+                    title={circlePhase === "recording" ? "Остановить и отправить" : "Начать запись"}
+                  >
+                    {circlePhase === "recording"
+                      ? <Square size={24} fill="#ef4444" className="text-red-500" />
+                      : <span className="w-7 h-7 rounded-full bg-red-500" />}
+                  </button>
+                )}
+              </div>
+
+              <button
+                onClick={flipCircleCamera}
+                disabled={circlePhase !== "ready"}
+                className="w-12 h-12 rounded-full bg-white/15 text-white flex items-center justify-center disabled:opacity-30"
+                title="Сменить камеру"
+              >
+                <SwitchCamera size={22} />
+              </button>
+            </div>
+          )}
+
+          {circlePhase !== "error" && (
             <button
-              onClick={flipCircleCamera}
-              disabled={circlePhase !== "ready"}
-              className="w-12 h-12 rounded-full bg-white/15 text-white flex items-center justify-center disabled:opacity-30"
-              title="Сменить камеру"
+              type="button"
+              onClick={() => circleGalleryInputRef.current?.click()}
+              className="mt-4 text-xs text-white/70 hover:text-white inline-flex items-center gap-1.5"
             >
-              <SwitchCamera size={22} />
+              <Upload size={13} /> Или выбрать видео из галереи
             </button>
+          )}
+          <input
+            ref={circleGalleryInputRef}
+            type="file"
+            accept="video/*"
+            className="hidden"
+            onChange={(event) => {
+              const file = event.target.files?.[0] || null;
+              event.target.value = "";
+              if (file) void pickCircleVideo(file);
+            }}
+          />
+        </div>
+      )}
+
+      {deleteTarget && (
+        <div className="fixed inset-0 z-[270] bg-black/50 flex items-center justify-center p-4" onClick={() => !deletingMessage && setDeleteTarget(null)}>
+          <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl" onClick={(event) => event.stopPropagation()}>
+            <div className="w-11 h-11 rounded-2xl bg-red-50 text-red-500 flex items-center justify-center mb-3"><Trash2 size={20} /></div>
+            <h3 className="font-bold text-gray-900 text-lg">Удалить сообщение?</h3>
+            <p className="text-sm text-gray-500 mt-1">Оно исчезнет из чата у всех участников. История сохранится только у администрации.</p>
+            <div className="flex gap-2 mt-4">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                disabled={deletingMessage}
+                className="flex-1 py-2.5 rounded-xl border border-gray-200 text-sm font-medium text-gray-600 hover:bg-gray-50 disabled:opacity-50"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                onClick={deleteMessage}
+                disabled={deletingMessage}
+                className="flex-1 py-2.5 rounded-xl bg-red-500 text-white text-sm font-semibold hover:bg-red-600 disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+              >
+                {deletingMessage ? <Loader2 size={15} className="animate-spin" /> : <Trash2 size={15} />}
+                Удалить
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {aliasModal && (
+        <div className="fixed inset-0 z-[270] bg-black/50 flex items-end sm:items-center justify-center sm:p-4" onClick={() => setAliasModal(null)}>
+          <div className="w-full sm:max-w-sm rounded-t-3xl sm:rounded-2xl bg-white p-5 pb-7 sm:pb-5 shadow-2xl" onClick={(event) => event.stopPropagation()}>
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="font-bold text-gray-900 text-lg">Имя собеседника</h3>
+              <button type="button" onClick={() => setAliasModal(null)} className="text-gray-400 hover:text-gray-600"><X size={20} /></button>
+            </div>
+            <div className="flex items-center gap-2.5 mb-3">
+              <Avatar user={aliasModal} size={38} accent={settings.accent} />
+              <div className="text-xs text-gray-500">Сейчас: <span className="font-medium text-gray-700">{displayName(aliasModal)}</span></div>
+            </div>
+            <input
+              value={aliasInput}
+              onChange={(event) => setAliasInput(event.target.value)}
+              onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); void saveAlias(); } }}
+              placeholder="Как называть этого человека?"
+              maxLength={64}
+              className="w-full rounded-xl px-3 py-2.5 text-sm bg-gray-50 border outline-none focus:ring-2 focus:ring-blue-500/30"
+              autoFocus
+            />
+            <p className="text-[11px] text-gray-400 mt-1.5">Это имя видите только вы — собеседник его не увидит.</p>
+            <div className="flex gap-2 mt-4">
+              <button type="button" onClick={() => void resetAlias()} className="px-3 py-2.5 rounded-xl border border-gray-200 text-sm text-gray-600 hover:bg-gray-50">
+                Сбросить
+              </button>
+              <button type="button" onClick={() => void saveAlias()} className="flex-1 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700">
+                Сохранить
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {groupEditOpen && activeConversation && (
+        <div className="fixed inset-0 z-[270] bg-black/50 flex items-end sm:items-center justify-center sm:p-4" onClick={() => setGroupEditOpen(false)}>
+          <div className="w-full sm:max-w-sm rounded-t-3xl sm:rounded-2xl bg-white p-5 pb-7 sm:pb-5 shadow-2xl" onClick={(event) => event.stopPropagation()}>
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="font-bold text-gray-900 text-lg">Настройки группы</h3>
+              <button type="button" onClick={() => setGroupEditOpen(false)} className="text-gray-400 hover:text-gray-600"><X size={20} /></button>
+            </div>
+            <div className="flex items-center gap-3 mb-4">
+              <div className="relative">
+                <ConversationAvatar conversation={activeConversation} currentUserId={user?.id} accent={settings.accent} size={64} label={titleFor(activeConversation)} />
+                <button
+                  type="button"
+                  onClick={() => groupAvatarInputRef.current?.click()}
+                  disabled={groupAvatarUploading}
+                  className="absolute -bottom-1 -right-1 w-7 h-7 rounded-full bg-blue-600 text-white flex items-center justify-center shadow-md disabled:opacity-50"
+                  title="Сменить аватарку группы"
+                >
+                  {groupAvatarUploading ? <Loader2 size={14} className="animate-spin" /> : <Camera size={14} />}
+                </button>
+              </div>
+              <div className="min-w-0">
+                <div className="font-semibold text-gray-900 truncate">{activeConversation.title}</div>
+                <button
+                  type="button"
+                  onClick={() => groupAvatarInputRef.current?.click()}
+                  disabled={groupAvatarUploading}
+                  className="text-xs text-blue-600 font-medium mt-0.5 disabled:opacity-50"
+                >
+                  {groupAvatarUploading ? "Загружаем…" : "Сменить аватарку"}
+                </button>
+              </div>
+            </div>
+            <label className="text-xs font-semibold text-gray-600">Название группы</label>
+            <input
+              value={groupTitleEdit}
+              onChange={(event) => setGroupTitleEdit(event.target.value)}
+              onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); void saveGroupTitle(); } }}
+              maxLength={100}
+              placeholder="Название группы"
+              className="w-full rounded-xl px-3 py-2.5 text-sm bg-gray-50 border outline-none focus:ring-2 focus:ring-blue-500/30 mt-1"
+              autoFocus
+            />
+            <div className="flex gap-2 mt-4">
+              <button type="button" onClick={() => setGroupEditOpen(false)} className="flex-1 py-2.5 rounded-xl border border-gray-200 text-sm font-medium text-gray-600 hover:bg-gray-50">
+                Отмена
+              </button>
+              <button type="button" onClick={() => void saveGroupTitle()} className="flex-1 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700">
+                Сохранить
+              </button>
+            </div>
           </div>
         </div>
       )}
