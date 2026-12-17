@@ -4,6 +4,7 @@ import Link from "next/link";
 import { Trash2, Send, CheckCircle2, KeyRound, Share2, Bell, ArrowLeft, CalendarDays, LayoutTemplate, UserRound, Loader2 } from "lucide-react";
 import { apiFetch } from "../lib/api";
 import { useAuth } from "../providers/AuthProvider";
+import { useSiteSettings } from "../providers/SiteSettingsProvider";
 
 const VAPID_PUBLIC_KEY = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || "";
 
@@ -18,6 +19,7 @@ function urlBase64ToUint8Array(base64String: string) {
 
 export default function SettingsPage() {
   const { user, logout } = useAuth();
+  const { isHidden } = useSiteSettings();
   const [offset, setOffset] = useState(30);
   const [timezone, setTimezone] = useState("Europe/Moscow");
   const [telegramId, setTelegramId] = useState<number | null>(null);
@@ -232,13 +234,15 @@ export default function SettingsPage() {
       </div>
 
       {/* Шаблоны недели */}
-      <div className="bg-white rounded-2xl shadow-sm border p-5">
-        <h3 className="font-bold mb-2 flex items-center gap-2"><LayoutTemplate size={20} className="text-purple-600" /> Шаблон недели</h3>
-        <p className="text-xs text-gray-500 mb-4">Составьте сетку занятий на неделю, и система продублирует её на 4 недели вперед.</p>
-        <Link href="/templates" className="block text-center px-5 py-3 bg-purple-600 text-white rounded-xl font-medium hover:bg-purple-700 transition-colors">
-          Открыть шаблон недели
-        </Link>
-      </div>
+      {!isHidden("templates") && (
+        <div className="bg-white rounded-2xl shadow-sm border p-5">
+          <h3 className="font-bold mb-2 flex items-center gap-2"><LayoutTemplate size={20} className="text-purple-600" /> Шаблон недели</h3>
+          <p className="text-xs text-gray-500 mb-4">Составьте сетку занятий на неделю, и система продублирует её на 4 недели вперед.</p>
+          <Link href="/templates" className="block text-center px-5 py-3 bg-purple-600 text-white rounded-xl font-medium hover:bg-purple-700 transition-colors">
+            Открыть шаблон недели
+          </Link>
+        </div>
+      )}
 
       {/* Даты экзаменов */}
       <div className="bg-white rounded-2xl shadow-sm border p-5">
