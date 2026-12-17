@@ -29,16 +29,19 @@ def _as_utc(dt: datetime | None) -> datetime | None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
 
-async def send_push_to_user(user_id, title, body):
+async def send_push_to_user(user_id, title, body, url: str | None = None):
     if not webpush or not settings.vapid_private_key:
         return
+    payload = {"title": title, "body": body}
+    if url:
+        payload["url"] = url
     async with async_session() as db:
         res = await db.execute(select(PushSubscription).where(PushSubscription.user_id == user_id))
         for sub in res.scalars().all():
             try:
                 webpush(
                     subscription_info={"endpoint": sub.endpoint, "keys": {"p256dh": sub.p256dh, "auth": sub.auth}},
-                    data=json.dumps({"title": title, "body": body}),
+                    data=json.dumps(payload),
                     vapid_private_key=settings.vapid_private_key,
                     vapid_claims={"sub": settings.vapid_subject}
                 )
