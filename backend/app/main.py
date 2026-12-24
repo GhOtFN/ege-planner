@@ -1,4 +1,5 @@
 import asyncio
+import os
 import time
 from contextlib import asynccontextmanager
 from uuid import UUID
@@ -164,21 +165,30 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             print("--> [STARTUP ERROR] Superadmin creation failed:", str(e))
 
-    print("--> [STARTUP] Starting scheduler...")
-    if not scheduler.running:
-        scheduler.start()
+    # На Vercel (serverless) нет постоянного процесса: планировщик и polling бота
+    # там работать не могут и только создают конфликтующие экземпляры.
+    # Отключаем фоновые задачи автоматически; при необходимости — вручную через DISABLE_BACKGROUND_TASKS=1.
+    serverless = bool(os.getenv("VERCEL")) or os.getenv("DISABLE_BACKGROUND_TASKS", "").lower() in ("1", "true", "yes")
 
-    if bot:
-        print("--> [STARTUP] Starting bot polling...")
-        asyncio.create_task(dp.start_polling(bot))
-        
+    if serverless:
+        print("--> [STARTUP] Serverless mode: scheduler and bot polling disabled.")
+    else:
+        print("--> [STARTUP] Starting scheduler...")
+        if not scheduler.running:
+            scheduler.start()
+
+        if bot:
+            print("--> [STARTUP] Starting bot polling...")
+            asyncio.create_task(dp.start_polling(bot))
+
     print("--> [STARTUP] Application startup complete! Ready to accept requests.")
     yield
     print("--> [SHUTDOWN] Stopping application...")
-    if scheduler.running:
-        scheduler.shutdown(wait=False)
-    if bot:
-        await bot.session.close()
+    if not serverless:
+        if scheduler.running:
+            scheduler.shutdown(wait=False)
+        if bot:
+            await bot.session.close()
 
 
 app = FastAPI(lifespan=lifespan)
